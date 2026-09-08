@@ -17,7 +17,9 @@ on:
 
 jobs:
   test-protocol:
-    runs-on: ubuntu-latest
+    # Fixo em 22.04 (não "ubuntu-latest"): o toolchain do Swift 5.9 ainda não tem build
+    # publicado pra versões mais novas do Ubuntu, e "latest" já mudou de versão antes.
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
       - uses: swift-actions/setup-swift@v2
@@ -27,7 +29,10 @@ jobs:
         run: swift test
 
   build-ios:
-    runs-on: macos-14
+    # macos-14 vem com Xcode 15.4, que não abre o formato de projeto gerado pelas
+    # versões atuais do XcodeGen (formato 77, exige Xcode 16+). macos-15 já traz Xcode
+    # compatível. macos-14 também está sendo descontinuado pela GitHub em 2026.
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - name: Instalar XcodeGen
@@ -60,7 +65,10 @@ jobs:
   # esse é o caminho pra instalar no iPhone sem precisar de Mac.
   deploy-testflight:
     if: github.event_name == 'workflow_dispatch'
-    runs-on: macos-14
+    # macos-14 vem com Xcode 15.4, que não abre o formato de projeto gerado pelas
+    # versões atuais do XcodeGen (formato 77, exige Xcode 16+). macos-15 já traz Xcode
+    # compatível. macos-14 também está sendo descontinuado pela GitHub em 2026.
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - name: Instalar XcodeGen
