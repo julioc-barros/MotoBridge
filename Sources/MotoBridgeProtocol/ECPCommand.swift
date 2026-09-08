@@ -23,6 +23,20 @@ public enum ECPCommand {
     // Descobertos na captura real (não estavam documentados nas classes decompiladas):
     public static let wifiBridgeInfo: UInt8 = 82                    // P2C — credenciais do hotspot WiFi pra ponte de mirror. Validado.
     public static let networkInterfaceReport: UInt8 = 83              // C2P — a moto reporta seu IP na rede WiFi. Validado.
+    /// C2P (0x59) — descoberto em 2026-09-08 na 1ª captura com o painel de verdade
+    /// (`fotos/motobridge_log_2026-09-08T17-38-02Z.txt`), mandado automaticamente pelo
+    /// painel logo após a conexão, ANTES de qualquer resposta nossa. NÃO existe no APK
+    /// decompilado (confirmado — não é um comando documentado pelo app oficial nesta
+    /// versão). Payload observado (142 bytes): 2 bytes de prefixo (`67 AF`) + 2 bytes zero,
+    /// depois a string ASCII "CARBITDC0D3003BDB5" (o mesmo ID exibido no QR code de
+    /// pareamento do painel) padded com zeros, depois a string ASCII "ASDF!@#$asdf1234"
+    /// (parece uma chave/senha padrão de fábrica do chip BLE) padded com zeros, e por fim
+    /// alguns bytes de flag/status (`00 02 00 00 00 00 01 00...`) só com zeros depois.
+    /// HIPÓTESE não confirmada: pode ser um desafio de autenticação/pareamento que o app
+    /// oficial responde de algum jeito (ecoando a chave?) antes do painel "confiar" no
+    /// cliente e mudar de tela — nosso app hoje só loga isso, não responde nada. Ver
+    /// ESTADO_DO_PROJETO.md, changelog 2026-09-08, pra mais contexto e o que falta validar.
+    public static let deviceAuthAnnounce: UInt8 = 89
 }
 
 /// Erros de validação/campo usados pelos encoders.

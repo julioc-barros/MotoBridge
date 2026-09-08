@@ -56,6 +56,17 @@ public final class BLEManager: NSObject, ObservableObject {
     @Published public private(set) var state: ConnectionState = .idle
     @Published public private(set) var handshakeStatus: Int? = nil
 
+    /// Credenciais do Hotspot Pessoal (digitadas pelo usuário), injetado pelo
+    /// `MotoBridgeApp`. Quando configurado e o handshake BLE fecha (status 2), manda
+    /// cmd 82 (`ECPWifiBridge.buildAPInfo`) pra tentar subir a ponte WiFi/mirror.
+    public var hotspotConfig: HotspotConfig?
+    /// Cliente do "identity check" TCP na porta 10930 do painel (ver
+    /// ESTADO_DO_PROJETO.md seção 7.1) — conectado assim que o cmd 83 reporta o IP dele.
+    public let mirrorBridge = MirrorBridgeClient()
+    /// Evita mandar cmd 82 de novo a cada ping de keepalive depois que a ponte já foi
+    /// oferecida uma vez nesta sessão de conexão.
+    private var didOfferWifiBridge = false
+
     /// Frames C2P (moto -> celular) já reassemblados e prontos pra quem quiser consumir
     /// (ex.: a camada de telemetria). Publicado via Combine pra não travar o BLE thread.
     public let incomingFrames = PassthroughSubject<ECPFrame.Parsed, Never>()
@@ -117,8 +128,23 @@ public final class BLEManager: NSObject, ObservableObject {
         fallbackScanTimer = nil
         handshakeTimer?.invalidate()
         handshakeTimer = nil
+        didOfferWifiBridge = false
+        mirrorBridge.disconnect()
         if let peripheral = panelPeripheral {
             centralManager.cancelPeripheralConnection(peripheral)
+        }
+    }
+
+    /// Manda cmd 82 (`ECPWifiBridge.buildAPInfo`) com as credenciais do Hotspot Pessoal
+    /// assim que o handshake BLE fecha (status 2) — uma vez por conexão. O painel deve
+    /// responder com cmd 83 (`networkInterfaceReport`), tratado em `didUpdateValueFor`,
+    /// que dispara a conexão do `mirrorBridge` na porta 10930.
+    private func offerWifiBridgeIfNeeded() {
+        guard !didOfferWifiBridge, let config = hotspotConfig, config.isConfigured else { return }
+        didOfferWifiBridge = true
+        let info = ECPWifiBridge.APInfo(auth: "WPA2", ssid: config.ssid, pwd: config.password, ip: nil)
+        if let apInfoFrame = try? ECPWifiBridge.buildAPInfo(info) {
+            send(apInfoFrame)
         }
     }
 
@@ -247,7 +273,13 @@ extension BLEManager: CBPeripheralDelegate {
                     handshakeStatus = status.status
                     if status.status == 2 {
                         state = .connected
+                        offerWifiBridgeIfNeeded()
                     }
+                }
+                if frame.command == ECPCommand.networkInterfaceReport,
+                   let ifaces = ECPWifiBridge.parseNetworkInterfaceReport(frame.payload),
+                   let ip = ifaces.first(where: { !$0.ip.isEmpty && $0.ip != "0.0.0.0" })?.ip {
+                    mirrorBridge.connect(toPanelIP: ip)
                 }
             }
         }

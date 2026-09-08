@@ -8,13 +8,17 @@ struct MotoBridgeApp: App {
     @StateObject private var ble: BLEManager
     @StateObject private var navigation: NavigationManager
     @StateObject private var telemetry: TelemetryStore
+    @StateObject private var hotspotConfig: HotspotConfig
 
     init() {
         let phoneID = MotoBridgeApp.loadOrCreatePhoneID()
         let bleManager = BLEManager(phoneID: phoneID)
+        let hotspot = HotspotConfig()
+        bleManager.hotspotConfig = hotspot
         _ble = StateObject(wrappedValue: bleManager)
         _navigation = StateObject(wrappedValue: NavigationManager(bleManager: bleManager))
         _telemetry = StateObject(wrappedValue: TelemetryStore(bleManager: bleManager))
+        _hotspotConfig = StateObject(wrappedValue: hotspot)
     }
 
     var body: some Scene {
@@ -23,6 +27,8 @@ struct MotoBridgeApp: App {
                 .environmentObject(ble)
                 .environmentObject(navigation)
                 .environmentObject(telemetry)
+                .environmentObject(hotspotConfig)
+                .environmentObject(ble.mirrorBridge)
         }
     }
 

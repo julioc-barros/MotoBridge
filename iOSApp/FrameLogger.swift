@@ -20,6 +20,7 @@ public final class FrameLogger: ObservableObject {
         case rx = "RX"
         case rxRaw = "RX-raw"
         case scan = "SCAN"
+        case mirror = "MIRROR"
     }
 
     public struct Entry: Identifiable {
@@ -86,6 +87,19 @@ public final class FrameLogger: ObservableObject {
         ))
     }
 
+    /// Loga uma etapa do handshake TCP da ponte WiFi/mirror (porta 10930, ver
+    /// ESTADO_DO_PROJETO.md seção 7.1) — não é um frame ECP, então guarda o texto puro
+    /// (JSON ou mensagem de status) em vez de tentar casar com `ECPCommand`.
+    public func logMirror(direction: Direction, text: String) {
+        append(Entry(
+            timestamp: Date(),
+            direction: direction,
+            command: nil,
+            commandName: "mirror-bridge",
+            hex: text
+        ))
+    }
+
     public func clear() {
         entries.removeAll()
     }
@@ -149,6 +163,7 @@ public final class FrameLogger: ObservableObject {
         case ECPCommand.connAck: return "connAck"
         case ECPCommand.wifiBridgeInfo: return "wifiBridgeInfo"
         case ECPCommand.networkInterfaceReport: return "networkInterfaceReport"
+        case ECPCommand.deviceAuthAnnounce: return "deviceAuthAnnounce (não documentado — ver ESTADO_DO_PROJETO.md)"
         default: return "desconhecido"
         }
     }

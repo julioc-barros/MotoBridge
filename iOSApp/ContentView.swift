@@ -32,6 +32,8 @@ struct ContentView: View {
 
 private struct ConnectionTab: View {
     @EnvironmentObject private var ble: BLEManager
+    @EnvironmentObject private var hotspotConfig: HotspotConfig
+    @EnvironmentObject private var mirrorBridge: MirrorBridgeClient
 
     var body: some View {
         NavigationView {
@@ -41,6 +43,21 @@ private struct ConnectionTab: View {
                     if let status = ble.handshakeStatus {
                         LabeledContent("Handshake", value: "\(status)")
                     }
+                }
+                Section("Ponte WiFi (mirror)") {
+                    TextField("SSID do Hotspot Pessoal", text: $hotspotConfig.ssid)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    SecureField("Senha do Hotspot Pessoal", text: $hotspotConfig.password)
+                    LabeledContent("Ponte mirror", value: describe(mirrorBridge.status))
+                    Text("Ligue o Hotspot Pessoal em Ajustes primeiro (iOS não deixa um "
+                         + "app de terceiro criar hotspot sozinho). Preencha aqui as "
+                         + "mesmas credenciais — são mandadas ao painel (cmd 82) assim "
+                         + "que a conexão BLE fecha, testando se a ponte WiFi (mirror) "
+                         + "é o passo que falta pro painel sair da tela de pareamento. "
+                         + "Ver ESTADO_DO_PROJETO.md, seção 7.1.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
                 }
                 Section {
                     Button(action: { ble.startScan() }) {
@@ -87,6 +104,17 @@ private struct ConnectionTab: View {
         case .handshaking: return "Autenticando…"
         case .connected: return "Conectado"
         case .disconnected(let reason): return "Desconectado" + (reason.map { " (\($0))" } ?? "")
+        }
+    }
+
+    private func describe(_ status: MirrorBridgeClient.Status) -> String {
+        switch status {
+        case .idle: return "Ocioso"
+        case .connecting: return "Conectando…"
+        case .sentIdentity: return "Identidade enviada…"
+        case .accepted: return "Aceita ✅"
+        case .rejected: return "Rejeitada ❌"
+        case .failed(let message): return "Falhou (\(message))"
         }
     }
 }
@@ -316,4 +344,6 @@ private struct ActivityView: UIViewControllerRepresentable {
         .environmentObject(ble)
         .environmentObject(NavigationManager(bleManager: ble))
         .environmentObject(TelemetryStore(bleManager: ble))
+        .environmentObject(HotspotConfig())
+        .environmentObject(ble.mirrorBridge)
 }
