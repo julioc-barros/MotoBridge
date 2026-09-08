@@ -2,9 +2,12 @@ name: MotoBridge CI
 
 # Roda inteiramente na nuvem (runners da GitHub) — não precisa de um Mac próprio.
 # 1) "test-protocol" valida a camada ECPFrame/ECPCommand/etc. (Linux, rápido, todo push).
-# 2) "build-ios" gera o projeto Xcode via XcodeGen e compila o app pra iOS num runner
-#    macOS hospedado, sem assinatura (só valida que compila). Pra gerar um .ipa
-#    instalável de verdade, veja o job manual "archive-ipa" e o README.
+# 2) "build-ios" gera o projeto Xcode via XcodeGen, compila sem assinatura (só valida
+#    que compila) e empacota um .ipa NÃO ASSINADO como artifact — esse .ipa é o que
+#    você baixa e sideloada com Sideloadly/AltStore usando seu Apple ID grátis (ver
+#    README, seção "Instalar sem pagar o Developer Program"). Roda em todo push.
+# 3) "deploy-testflight" é o caminho alternativo pago (Apple Developer Program,
+#    US$99/ano) — só roda manual, e só depois de configurar os secrets no README.
 
 on:
   push:
@@ -36,8 +39,20 @@ jobs:
           xcodebuild -project MotoBridge.xcodeproj \
             -scheme MotoBridge \
             -destination "generic/platform=iOS" \
+            -derivedDataPath DerivedData \
             CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
             build
+      - name: Empacotar .ipa não assinado (pra sideload com Apple ID grátis)
+        run: |
+          APP_PATH=$(find DerivedData -maxdepth 6 -name "MotoBridge.app" | head -1)
+          echo "App encontrado em: $APP_PATH"
+          mkdir -p Payload
+          cp -r "$APP_PATH" Payload/
+          zip -r MotoBridge-unsigned.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MotoBridge-unsigned-ipa
+          path: MotoBridge-unsigned.ipa
 
   # Job manual — só roda quando disparado à mão (Actions -> Run workflow) e só depois
   # que os secrets de assinatura estiverem configurados no repositório (ver README,

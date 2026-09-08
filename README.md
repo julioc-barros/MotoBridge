@@ -76,9 +76,43 @@ GitHub, de graça (dentro da cota gratuita de Actions). Basta subir esta pasta p
 repositório no GitHub — a cada push, o job `build-ios` já confirma que o app compila,
 sem você tocar em nenhum Mac. Isso sozinho já serve pra pegar erros de compilação cedo.
 
-Pra ir além e instalar de verdade no iPhone via TestFlight (job `deploy-testflight`,
-disparado manual em Actions → Run workflow), com conta Apple Developer paga já ativa,
-faltam estes passos (todos feitos no navegador, sem precisar de Mac):
+#### Instalar sem pagar o Developer Program (recomendado, grátis)
+
+Todo push já gera um `.ipa` **não assinado** como artifact do job `build-ios`
+(`MotoBridge-unsigned-ipa`, baixável em Actions → clique na execução → seção
+Artifacts). Pra instalar esse `.ipa` no iPhone sem pagar nada, use um Apple ID grátis
+(o mesmo que você já usa no iPhone serve) com uma ferramenta de sideload que roda no
+Windows:
+
+1. **Baixar o `.ipa`**: GitHub → aba Actions → última execução do workflow "MotoBridge
+   CI" (ou dispare uma manual) → job `build-ios` → seção Artifacts, no fim da página →
+   baixar `MotoBridge-unsigned-ipa` (vem como `.zip`, dentro tem o `.ipa`).
+2. **Instalar o Sideloadly** (Windows/Mac, grátis): https://sideloadly.io — baixa,
+   instala, abre.
+3. **Conectar o iPhone** no PC por cabo USB (a primeira vez precisa confiar no
+   computador, tela do iPhone pede isso).
+4. **No Sideloadly**: arrastar o `.ipa` baixado pra janela do programa, selecionar o
+   iPhone conectado, digitar seu Apple ID e senha (o Sideloadly usa isso só pra pedir
+   um certificado de desenvolvedor grátis da Apple — não precisa de conta paga) e
+   clicar em Start. Ele assina o app na hora com esse certificado grátis e instala.
+5. **No iPhone**: na primeira abertura, vai pedir pra confiar no desenvolvedor — Ajustes
+   → Geral → VPN e Gerenciamento de Dispositivo → confiar no seu Apple ID.
+6. **Limitação a saber**: apps instalados assim com Apple ID grátis **expiram em 7
+   dias** — depois disso o app para de abrir e precisa repetir o passo 4 (o Sideloadly
+   lembra as configurações, é rápido). Alternativa pra não precisar repetir manualmente:
+   o **AltStore** (https://altstore.io) faz a mesma coisa mas com um app "AltServer"
+   que fica rodando no PC e renova o app sozinho, em segundo plano, sempre que o
+   iPhone estiver na mesma rede Wi-Fi do PC por alguns minutos a cada semana.
+
+Esse caminho não usa `fastlane`, `match` nem nenhum secret do GitHub — só o job
+`build-ios`, que já está funcionando.
+
+#### Alternativa paga: TestFlight (sem o limite de 7 dias, mas custa US$99/ano)
+
+Se um dia quiser deixar de repetir o sideload a cada semana, o caminho é o Apple
+Developer Program pago. Job `deploy-testflight`, disparado manual em Actions → Run
+workflow, com conta Apple Developer paga já ativa — faltam estes passos (todos feitos
+no navegador, sem precisar de Mac):
 
 1. **Registrar o bundle ID** `com.jcbarros.motobridge` em
    https://developer.apple.com/account → Certificates, IDs & Profiles → Identifiers.
