@@ -16,18 +16,35 @@ public enum ECPHandshake {
         try ECPFrame.build(command: ECPCommand.connHandshake, payload: [])
     }
 
-    public struct HandshakeStatus {
-        public let status: Int
+    /// Credenciais do AP que o PRÓPRIO painel sobe (descoberto em 2026-09-08, teste de
+    /// campo com foto do app oficial pedindo pra conectar em "AP630_BDB5"). Vem dentro da
+    /// resposta do cmd 80 quando `status == 1` — variante nunca documentada antes (só
+    /// conhecíamos -1 e 2). Isso inverte a hipótese anterior: não é o celular que sobe um
+    /// hotspot e manda credencial pro painel (cmd 82) — é o painel que já tem seu próprio
+    /// AP, e é o CELULAR que precisa entrar nele. Ver ESTADO_DO_PROJETO.md.
+    public struct CarNetDeviceInfo {
+        public let ssid: String
+        public let pwd: String
+        public let auth: String?
     }
 
-    /// Faz o parse da resposta do painel ao ping (comando 80, payload JSON `{"status": N}`).
-    /// Valores observados na captura real: -1 (não conectado/handshake pendente) e 2 (conectado).
+    public struct HandshakeStatus {
+        public let status: Int
+        public let carNetDeviceInfo: CarNetDeviceInfo?
+    }
+
+    /// Faz o parse da resposta do painel ao ping (comando 80, payload JSON `{"status": N}`,
+    /// ou `{"status":1,"carNetDeviceInfo":{"ssid":...,"pwd":...}}` quando o painel está
+    /// oferecendo o AP próprio dele). Valores observados: -1 (pendente), 1 (oferecendo AP
+    /// próprio) e 2 (conectado).
     public static func parseHandshakeStatus(_ payload: [UInt8]) -> HandshakeStatus? {
         let text = String(decoding: payload, as: UTF8.self)
         guard let data = text.data(using: .utf8) else { return nil }
-        struct Wire: Decodable { let status: Int }
+        struct WireCarNetInfo: Decodable { let ssid: String; let pwd: String; let auth: String? }
+        struct Wire: Decodable { let status: Int; let carNetDeviceInfo: WireCarNetInfo? }
         guard let wire = try? JSONDecoder().decode(Wire.self, from: data) else { return nil }
-        return HandshakeStatus(status: wire.status)
+        let info = wire.carNetDeviceInfo.map { CarNetDeviceInfo(ssid: $0.ssid, pwd: $0.pwd, auth: $0.auth) }
+        return HandshakeStatus(status: wire.status, carNetDeviceInfo: info)
     }
 }
 

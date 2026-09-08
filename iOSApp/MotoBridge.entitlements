@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Necessário pra NEHotspotConfigurationManager (entrar no AP WiFi próprio do
+	     painel — ver BLEManager.joinPanelWifiIfNeeded, descoberto em 2026-09-08).
+	     RISCO: essa entitlement pode não ficar disponível em provisionamento com Apple
+	     ID grátis/conta pessoal (o esquema atual de sideload via Sideloadly/AltStore) —
+	     só confirmado testando o build. Se o CI/assinatura falhar por causa dela, é sinal
+	     de que precisa de conta Apple Developer paga. Ver ESTADO_DO_PROJETO.md. -->
+	<key>com.apple.developer.networking.HotspotConfiguration</key>
+	<true/>
+</dict>
+</plist>

@@ -1,6 +1,7 @@
 import Foundation
 import CoreBluetooth
 import Combine
+import NetworkExtension
 import MotoBridgeProtocol
 
 /// Gerencia a conexão BLE com o painel da Urban 150.
@@ -71,6 +72,10 @@ public final class BLEManager: NSObject, ObservableObject {
     /// Evita mandar cmd 82 de novo a cada ping de keepalive depois que a ponte já foi
     /// oferecida uma vez nesta sessão de conexão.
     private var didOfferWifiBridge = false
+    /// Evita chamar `NEHotspotConfigurationManager.apply` de novo a cada cmd80 com
+    /// status=1 (o painel manda esse status repetidamente enquanto espera o celular
+    /// entrar no AP dele) — uma tentativa por sessão de conexão.
+    private var didAttemptPanelWifiJoin = false
 
     /// Frames C2P (moto -> celular) já reassemblados e prontos pra quem quiser consumir
     /// (ex.: a camada de telemetria). Publicado via Combine pra não travar o BLE thread.
@@ -134,6 +139,7 @@ public final class BLEManager: NSObject, ObservableObject {
         handshakeTimer?.invalidate()
         handshakeTimer = nil
         didOfferWifiBridge = false
+        didAttemptPanelWifiJoin = false
         mirrorBridge.disconnect()
         if let peripheral = panelPeripheral {
             centralManager.cancelPeripheralConnection(peripheral)
@@ -150,6 +156,35 @@ public final class BLEManager: NSObject, ObservableObject {
         let info = ECPWifiBridge.APInfo(auth: "WPA2", ssid: config.ssid, pwd: config.password, ip: nil)
         if let apInfoFrame = try? ECPWifiBridge.buildAPInfo(info) {
             send(apInfoFrame)
+        }
+    }
+
+    /// Descoberto em 2026-09-08 (teste de campo + captura do app oficial fazendo
+    /// exatamente isso): o painel hospeda seu PRÓPRIO AP WiFi (SSID tipo `AP630_BDB5`,
+    /// senha fixa, WPA2) e manda essas credenciais no cmd 80 quando `status == 1` — uma
+    /// variante nunca documentada antes (só conhecíamos -1 e 2). A hipótese anterior
+    /// (celular sobe hotspot e manda pro painel via cmd 82) estava invertida: quem tem
+    /// que entrar na rede é o CELULAR. Isso explica a trava na tela de QR code: sem
+    /// entrar nesse AP, o celular nunca tem rota de rede até o IP que o painel reporta
+    /// no cmd 83, e o "identity check" TCP na porta 10930 falha silenciosamente sempre.
+    /// Ver ECPHandshake.swift (`CarNetDeviceInfo`) e ESTADO_DO_PROJETO.md.
+    private func joinPanelWifiIfNeeded(_ info: ECPHandshake.CarNetDeviceInfo) {
+        guard !didAttemptPanelWifiJoin else { return }
+        didAttemptPanelWifiJoin = true
+        FrameLogger.shared.logEvent("tentando entrar no AP do painel: ssid=\(info.ssid)")
+        let configuration = NEHotspotConfiguration(ssid: info.ssid, passphrase: info.pwd, isWEP: false)
+        configuration.joinOnce = false
+        NEHotspotConfigurationManager.shared.apply(configuration) { [weak self] error in
+            Task { @MainActor in
+                if let error {
+                    FrameLogger.shared.logEvent("FALHA ao entrar no AP do painel (\(info.ssid)): \(error.localizedDescription)")
+                    // Deixa tentar de novo no próximo cmd80 com status=1, já que essa
+                    // tentativa não teve sucesso.
+                    self?.didAttemptPanelWifiJoin = false
+                } else {
+                    FrameLogger.shared.logEvent("entrou (ou já estava) no AP do painel: \(info.ssid)")
+                }
+            }
         }
     }
 
@@ -293,6 +328,9 @@ extension BLEManager: CBPeripheralDelegate {
                 if frame.command == ECPCommand.connHandshake,
                    let status = ECPHandshake.parseHandshakeStatus(frame.payload) {
                     handshakeStatus = status.status
+                    if status.status == 1, let carNetInfo = status.carNetDeviceInfo {
+                        joinPanelWifiIfNeeded(carNetInfo)
+                    }
                     if status.status == 2 {
                         state = .connected
                         offerWifiBridgeIfNeeded()
