@@ -1,6 +1,7 @@
 import SwiftUI
 import MapKit
 import MotoBridgeProtocol
+import UIKit
 
 struct ContentView: View {
     @EnvironmentObject private var ble: BLEManager
@@ -17,6 +18,9 @@ struct ContentView: View {
 
             TelemetryTab()
                 .tabItem { Label("Telemetria", systemImage: "speedometer") }
+
+            DebugTab()
+                .tabItem { Label("Debug", systemImage: "ladybug") }
         }
         .onAppear {
             navigation.requestAuthorization()
@@ -215,6 +219,90 @@ private struct TelemetryTab: View {
             .navigationTitle("Telemetria")
         }
     }
+}
+
+// MARK: - Debug
+
+/// Wrapper só pra dar Identifiable a uma URL exportada, sem estender o tipo URL
+/// (evita colidir com uma futura conformidade Identifiable do próprio SDK).
+private struct ExportedLog: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+private struct DebugTab: View {
+    @ObservedObject private var logger = FrameLogger.shared
+    @State private var exportedLog: ExportedLog?
+
+    var body: some View {
+        NavigationView {
+            List {
+                Section {
+                    Text("Log bruto dos frames ECP (TX = celular→painel, RX = painel→celular "
+                         + "já reassemblado, RX-raw = notificação BLE crua). Deixa essa aba "
+                         + "aberta durante o teste na moto — conecta, navega, deixa a "
+                         + "telemetria rolar — e no fim toca em Exportar. É esse arquivo que "
+                         + "vai servir pra calibrar navegação/telemetria com calma depois, "
+                         + "sem precisar voltar até a moto.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                Section("\(logger.entries.count) entradas") {
+                    if logger.entries.isEmpty {
+                        Text("Nenhum frame registrado ainda.")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(logger.entries.reversed()) { entry in
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("\(entry.direction.rawValue)  \(entry.commandName)"
+                                     + (entry.command.map { " (\($0))" } ?? ""))
+                                    .font(.caption.bold())
+                                Text(entry.hex)
+                                    .font(.system(.caption2, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Debug")
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Menu {
+                        Button {
+                            if let url = logger.writeToDocuments() {
+                                exportedLog = ExportedLog(url: url)
+                            }
+                        } label: {
+                            Label("Exportar (compartilhar)", systemImage: "square.and.arrow.up")
+                        }
+                        Button(role: .destructive) {
+                            logger.clear()
+                        } label: {
+                            Label("Limpar log", systemImage: "trash")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                }
+            }
+            .sheet(item: $exportedLog) { export in
+                ActivityView(activityItems: [export.url])
+            }
+        }
+    }
+}
+
+/// Wrapper mínimo do UIActivityViewController (share sheet nativo) — usado pra
+/// compartilhar o arquivo de log exportado sem precisar de Mac/Files app.
+private struct ActivityView: UIViewControllerRepresentable {
+    let activityItems: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: activityItems, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
 
 #Preview {

@@ -71,6 +71,9 @@ public final class BLEManager: NSObject, ObservableObject {
     /// `ECPHandshake` etc.) pra característica de escrita.
     public func send(_ frame: [UInt8]) {
         guard let peripheral = panelPeripheral, let characteristic = writeCharacteristic else { return }
+        if let parsed = try? ECPFrame.parse(frame) {
+            FrameLogger.shared.log(direction: .tx, command: parsed.command, payload: parsed.payload)
+        }
         let data = Data(frame)
         // writeWithoutResponse é o mesmo tipo usado pelo app oficial na captura (ATT
         // opcode 0x52 "Write Command") — mais rápido, sem confirmação por pacote.
@@ -166,8 +169,10 @@ extension BLEManager: CBPeripheralDelegate {
         guard characteristic.uuid == Self.characteristicUUID, let data = characteristic.value else { return }
         let bytes = [UInt8](data)
         Task { @MainActor in
+            FrameLogger.shared.logRaw(direction: .rxRaw, bytes: bytes)
             let frames = assembler.feed(bytes)
             for frame in frames {
+                FrameLogger.shared.log(direction: .rx, command: frame.command, payload: frame.payload)
                 incomingFrames.send(frame)
                 if frame.command == ECPCommand.connHandshake,
                    let status = ECPHandshake.parseHandshakeStatus(frame.payload) {

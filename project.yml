@@ -30,6 +30,11 @@ targets:
       path: iOSApp/Info.plist
       properties:
         UILaunchScreen: {}
+        # Deixa o Documents do app visível no app Arquivos (Files) e no Finder/iTunes —
+        # é como o log exportado pela aba Debug (FrameLogger) fica acessível sem precisar
+        # de Xcode/Mac conectado, só pelo compartilhamento nativo do iOS.
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
         UIBackgroundModes:
           - bluetooth-central
         NSBluetoothAlwaysUsageDescription: >
