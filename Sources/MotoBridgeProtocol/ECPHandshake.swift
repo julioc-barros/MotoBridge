@@ -75,3 +75,17 @@ public enum ECPWifiBridge {
         return wire.data.map { NetworkInterface(name: $0.name, ip: $0.ip, mask: $0.mask) }
     }
 }
+
+/// Comando 89 (`deviceAuthAnnounce`), não documentado — ver ECPCommand.swift e
+/// ESTADO_DO_PROJETO.md pra contexto completo da hipótese.
+public enum ECPDeviceAuth {
+    /// HIPÓTESE experimental (2026-09-08, motivada pela descoberta do link do QR code —
+    /// que se mostrou ser só uma landing page estática de app-link, sem troca de segredo
+    /// via servidor): já que nenhuma captura real (app oficial incluído) jamais mostrou
+    /// resposta ao cmd 89, e a tela de pareamento nunca sai mesmo com BLE+ponte WiFi
+    /// completos, testar ecoar o payload de volta como cmd 89 — pode ser o "aperto de mão"
+    /// que falta pro painel confiar no cliente. Teste de campo decide.
+    public static func buildEchoResponse(payload: [UInt8]) throws -> [UInt8] {
+        try ECPFrame.build(command: ECPCommand.deviceAuthAnnounce, payload: payload)
+    }
+}

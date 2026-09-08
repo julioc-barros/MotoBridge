@@ -21,6 +21,15 @@ public final class FrameLogger: ObservableObject {
         case rxRaw = "RX-raw"
         case scan = "SCAN"
         case mirror = "MIRROR"
+        /// Eventos de ciclo de vida BLE (mudança de estado, conectou/desconectou, erro) —
+        /// adicionado em 2026-09-08 pra teste de campo mais rico: antes, uma desconexão ou
+        /// falha de conexão só mudava a propriedade `state`, sem deixar rastro no log
+        /// exportado. Agora todo evento relevante vira uma linha timestamped.
+        case event = "EVENT"
+        /// Marcação manual feita pelo usuário durante o teste (ex.: "tela ainda QR", "tela
+        /// mudou!") — pra correlacionar o que ele está vendo fisicamente no painel com o
+        /// timestamp exato dos frames, sem precisar sincronizar foto/vídeo separado depois.
+        case marker = "MARCA"
     }
 
     public struct Entry: Identifiable {
@@ -100,6 +109,20 @@ public final class FrameLogger: ObservableObject {
         ))
     }
 
+    /// Loga um evento de ciclo de vida BLE (mudança de estado do CBCentralManager,
+    /// conectou/desconectou/falhou, com o motivo/erro quando tiver). Ver comentário do
+    /// caso `.event` acima — existe pra nenhuma desconexão/falha passar em branco no log
+    /// exportado.
+    public func logEvent(_ text: String) {
+        append(Entry(timestamp: Date(), direction: .event, command: nil, commandName: "-", hex: text))
+    }
+
+    /// Loga uma marcação manual (usuário observando o painel fisicamente durante o
+    /// teste). Ver comentário do caso `.marker` acima.
+    public func logMarker(_ text: String) {
+        append(Entry(timestamp: Date(), direction: .marker, command: nil, commandName: "-", hex: text))
+    }
+
     public func clear() {
         entries.removeAll()
     }
@@ -135,11 +158,31 @@ public final class FrameLogger: ObservableObject {
         }
     }
 
+    /// A cada quantas entradas regrava o autosave em disco — pensado pra sobreviver a um
+    /// crash/fechamento do app no meio do teste na moto (custa uma ida a pé cara demais
+    /// pra arriscar perder o log todo por isso). Overwrite do mesmo arquivo, não acumula.
+    private let autosaveEvery = 15
+    private var entriesSinceAutosave = 0
+
     private func append(_ entry: Entry) {
         entries.append(entry)
         if entries.count > maxEntries {
             entries.removeFirst(entries.count - maxEntries)
         }
+        entriesSinceAutosave += 1
+        if entriesSinceAutosave >= autosaveEvery {
+            entriesSinceAutosave = 0
+            writeAutosave()
+        }
+    }
+
+    /// Sobrescreve sempre o mesmo arquivo (`motobridge_autosave.txt`), diferente de
+    /// `writeToDocuments()` que cria um novo arquivo timestamped por chamada explícita do
+    /// usuário. Silencioso de propósito — não deve interromper o teste se falhar.
+    private func writeAutosave() {
+        guard let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
+        let url = dir.appendingPathComponent("motobridge_autosave.txt")
+        try? exportText.write(to: url, atomically: true, encoding: .utf8)
     }
 
     private static func name(for command: UInt8) -> String {

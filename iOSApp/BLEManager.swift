@@ -53,7 +53,12 @@ public final class BLEManager: NSObject, ObservableObject {
     static let serviceUUID = CBUUID(string: "0000b360-d6d8-c7ec-bdf0-eab1bfc6bcbc")
     static let characteristicUUID = CBUUID(string: "0000b362-d6d8-c7ec-bdf0-eab1bfc6bcbc")
 
-    @Published public private(set) var state: ConnectionState = .idle
+    // Loga toda transição de estado no FrameLogger — adicionado em 2026-09-08 pra teste de
+    // campo mais rico: antes, uma desconexão/falha só mudava essa propriedade, sem deixar
+    // rastro no log exportado (o usuário só via os frames TX/RX pararem, sem saber por quê).
+    @Published public private(set) var state: ConnectionState = .idle {
+        didSet { FrameLogger.shared.logEvent("estado: \(state)") }
+    }
     @Published public private(set) var handshakeStatus: Int? = nil
 
     /// Credenciais do Hotspot Pessoal (digitadas pelo usuário), injetado pelo
@@ -180,6 +185,7 @@ public final class BLEManager: NSObject, ObservableObject {
 extension BLEManager: CBCentralManagerDelegate {
     public nonisolated func centralManagerDidUpdateState(_ central: CBCentralManager) {
         Task { @MainActor in
+            FrameLogger.shared.logEvent("Bluetooth central state: \(central.state.rawValue)")
             if central.state == .poweredOn {
                 // pronto pra escanear quando a UI chamar startScan()
             } else {
@@ -214,13 +220,29 @@ extension BLEManager: CBCentralManagerDelegate {
 
     public nonisolated func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         Task { @MainActor in
+            FrameLogger.shared.logEvent("conectou no periférico BLE (nível CoreBluetooth, antes do GATT/handshake)")
             state = .discoveringServices
             peripheral.discoverServices([Self.serviceUUID])
         }
     }
 
+    /// Antes de 2026-09-08 esse delegate nem existia — uma falha aqui (ex.: painel fora de
+    /// alcance no exato momento do connect) deixava o app preso silenciosamente em
+    /// "conectando", sem nada no log pra explicar.
+    public nonisolated func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        Task { @MainActor in
+            FrameLogger.shared.logEvent("FALHA ao conectar no periférico: \(error?.localizedDescription ?? "sem detalhe")")
+            state = .disconnected(reason: error?.localizedDescription ?? "falha ao conectar")
+        }
+    }
+
     public nonisolated func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         Task { @MainActor in
+            // Deixa explícito no log se foi o painel que derrubou a conexão (error != nil,
+            // ex.: depois de mandarmos o eco do cmd 89) ou se fomos nós que desconectamos
+            // de propósito (error == nil, ex.: botão Desconectar).
+            let reason = error?.localizedDescription ?? "desconexão local/esperada"
+            FrameLogger.shared.logEvent("DESCONECTOU do painel: \(reason)")
             handshakeTimer?.invalidate()
             handshakeTimer = nil
             writeCharacteristic = nil
@@ -280,6 +302,12 @@ extension BLEManager: CBPeripheralDelegate {
                    let ifaces = ECPWifiBridge.parseNetworkInterfaceReport(frame.payload),
                    let ip = ifaces.first(where: { !$0.ip.isEmpty && $0.ip != "0.0.0.0" })?.ip {
                     mirrorBridge.connect(toPanelIP: ip)
+                }
+                // Teste experimental (2026-09-08): ecoar cmd 89 de volta — ver ECPHandshake.swift
+                // (ECPDeviceAuth) e ESTADO_DO_PROJETO.md pra hipótese completa.
+                if frame.command == ECPCommand.deviceAuthAnnounce,
+                   let echo = try? ECPDeviceAuth.buildEchoResponse(payload: frame.payload) {
+                    send(echo)
                 }
             }
         }

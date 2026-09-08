@@ -265,6 +265,12 @@ private struct ExportedLog: Identifiable {
 private struct DebugTab: View {
     @ObservedObject private var logger = FrameLogger.shared
     @State private var exportedLog: ExportedLog?
+    @State private var markerText: String = ""
+
+    /// Marcações rápidas de um toque só — pensadas pra usar em pé do lado da moto, sem
+    /// precisar digitar. Cobrem as perguntas que mais importam pro teste de campo atual
+    /// (ver ESTADO_DO_PROJETO.md): o que a tela do painel está mostrando, e quando muda.
+    private let quickMarkers = ["Tela: QR code", "Tela MUDOU!", "Tela: mapa/nav", "Painel desligou/RST"]
 
     var body: some View {
         NavigationView {
@@ -272,13 +278,34 @@ private struct DebugTab: View {
                 Section {
                     Text("Log bruto (TX = celular→painel, RX = painel→celular já "
                          + "reassemblado, RX-raw = notificação BLE crua, SCAN = periférico "
-                         + "achado durante a busca, com nome/RSSI e se bateu o filtro). "
+                         + "achado durante a busca, EVENT = ciclo de vida BLE (conectou/"
+                         + "desconectou/erro), MARCA = anotação manual sua). "
                          + "Deixa essa aba aberta durante o teste na moto — conecta, navega, "
                          + "deixa a telemetria rolar — e no fim toca em Exportar. Se \"Conectar "
                          + "ao painel\" ainda travar, as entradas SCAN aqui mostram exatamente "
-                         + "o que o app está vendo por perto, mesmo sem conseguir conectar.")
+                         + "o que o app está vendo por perto, mesmo sem conseguir conectar. "
+                         + "O log também autosalva sozinho a cada ~15 entradas (arquivo "
+                         + "motobridge_autosave.txt), então mesmo se o app fechar sozinho não "
+                         + "perde o teste todo.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
+                }
+                Section("Marcar o que você está vendo agora") {
+                    ForEach(quickMarkers, id: \.self) { marker in
+                        Button(marker) {
+                            logger.logMarker(marker)
+                        }
+                    }
+                    HStack {
+                        TextField("Outra observação...", text: $markerText)
+                        Button("Marcar") {
+                            let text = markerText.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !text.isEmpty else { return }
+                            logger.logMarker(text)
+                            markerText = ""
+                        }
+                        .disabled(markerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
                 }
                 Section("\(logger.entries.count) entradas") {
                     if logger.entries.isEmpty {
