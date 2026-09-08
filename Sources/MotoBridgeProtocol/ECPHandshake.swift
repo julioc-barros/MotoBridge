@@ -39,6 +39,13 @@ public enum ECPWifiBridge {
         public let ssid: String
         public let pwd: String
         public let ip: String?
+
+        public init(auth: String, ssid: String, pwd: String, ip: String? = nil) {
+            self.auth = auth
+            self.ssid = ssid
+            self.pwd = pwd
+            self.ip = ip
+        }
     }
 
     /// Comando 82, P2C: credenciais do hotspot que o celular sobe pra moto conectar.
