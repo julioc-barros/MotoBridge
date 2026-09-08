@@ -53,10 +53,14 @@ private struct ConnectionTab: View {
                     }
                 }
                 Section {
-                    Text("Serviço BLE confirmado na captura real da Urban 150 "
-                         + "(0000b360…bcbc). Se o painel for de outra variante de chip, "
-                         + "essa tela vai ficar em \"scanning\" sem achar nada — nesse "
-                         + "caso precisamos escanear todos os serviços do periférico.")
+                    Text("Scan filtra pelo UUID de anúncio real do painel (6967) e, se "
+                         + "não achar nada em ~6s, cai pra um scan sem filtro casando pelo "
+                         + "nome \"WSB_EC_…\". O UUID de serviço GATT (0000b360…bcbc) só é "
+                         + "usado depois de conectar — corrigido em 2026-09-08 (a versão "
+                         + "anterior filtrava o scan com esse UUID, que nunca aparece no "
+                         + "anúncio, e por isso travava em \"scanning\" pra sempre). Se "
+                         + "ainda travar, veja a aba Debug: as entradas SCAN mostram tudo "
+                         + "que foi encontrado por perto, mesmo sem conectar.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -238,12 +242,13 @@ private struct DebugTab: View {
         NavigationView {
             List {
                 Section {
-                    Text("Log bruto dos frames ECP (TX = celular→painel, RX = painel→celular "
-                         + "já reassemblado, RX-raw = notificação BLE crua). Deixa essa aba "
-                         + "aberta durante o teste na moto — conecta, navega, deixa a "
-                         + "telemetria rolar — e no fim toca em Exportar. É esse arquivo que "
-                         + "vai servir pra calibrar navegação/telemetria com calma depois, "
-                         + "sem precisar voltar até a moto.")
+                    Text("Log bruto (TX = celular→painel, RX = painel→celular já "
+                         + "reassemblado, RX-raw = notificação BLE crua, SCAN = periférico "
+                         + "achado durante a busca, com nome/RSSI e se bateu o filtro). "
+                         + "Deixa essa aba aberta durante o teste na moto — conecta, navega, "
+                         + "deixa a telemetria rolar — e no fim toca em Exportar. Se \"Conectar "
+                         + "ao painel\" ainda travar, as entradas SCAN aqui mostram exatamente "
+                         + "o que o app está vendo por perto, mesmo sem conseguir conectar.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }

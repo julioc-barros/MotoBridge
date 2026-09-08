@@ -19,6 +19,7 @@ public final class FrameLogger: ObservableObject {
         case tx = "TX"
         case rx = "RX"
         case rxRaw = "RX-raw"
+        case scan = "SCAN"
     }
 
     public struct Entry: Identifiable {
@@ -66,6 +67,22 @@ public final class FrameLogger: ObservableObject {
             command: nil,
             commandName: "-",
             hex: bytes.map { String(format: "%02X", $0) }.joined(separator: " ")
+        ))
+    }
+
+    /// Loga um periférico BLE achado durante o scan (advertisement), antes de qualquer
+    /// conexão — adicionado depois do bug de 2026-09-08 em que o filtro do scan usava um
+    /// UUID que só existe pós-conexão, e por isso nada nunca aparecia aqui. Ajuda a ver,
+    /// numa próxima sessão de teste, exatamente o que o painel está anunciando (nome +
+    /// UUIDs), mesmo se a conexão automática ainda falhar.
+    public func logDiscovery(name: String?, rssi: Int, matchedFilter: Bool) {
+        let label = matchedFilter ? "match" : "sem match"
+        append(Entry(
+            timestamp: Date(),
+            direction: .scan,
+            command: nil,
+            commandName: "-",
+            hex: "nome=\(name ?? "(sem nome)") rssi=\(rssi) [\(label)]"
         ))
     }
 

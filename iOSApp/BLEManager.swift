@@ -3,16 +3,31 @@ import CoreBluetooth
 import Combine
 import MotoBridgeProtocol
 
-/// Gerencia a conexão BLE com o painel da Urban 150, usando o serviço/característica
-/// reais confirmados na captura (RELATORIO_PROTOCOLO.md, seção 7.1):
+/// Gerencia a conexão BLE com o painel da Urban 150.
 ///
-///   Serviço:        0000b360-d6d8-c7ec-bdf0-eab1bfc6bcbc
-///   Característica: 0000b362-d6d8-c7ec-bdf0-eab1bfc6bcbc  (write + writeWithoutResponse + notify)
+/// IMPORTANTE (bug corrigido em 2026-09-08 — app ficava travado em "Procurando
+/// painel..." pra sempre): o serviço/característica GATT usados depois de conectar
+/// SÃO os validados byte a byte na captura (RELATORIO_PROTOCOLO.md, seção 7.1):
 ///
-/// Nota: esse é o UUID confirmado no Redmi Note 7 usado pra captura. Se um dia o painel
-/// se revelar de um chip diferente (esse tipo de painel BLE suporta várias variantes de chip — ver
-/// BleUUIDs_jj_a.swift), dá pra escanear todos os serviços do periférico e cair no
-/// primeiro que bater com qualquer uma das variantes listadas ali.
+///   Serviço GATT:        0000b360-d6d8-c7ec-bdf0-eab1bfc6bcbc
+///   Característica GATT: 0000b362-d6d8-c7ec-bdf0-eab1bfc6bcbc  (write/writeWithoutResponse/notify)
+///
+/// Só que esse UUID de 128 bits NUNCA aparece no pacote de advertisement/scan-response
+/// do painel — ele só existe depois que já dá pra conectar (é o service discovery via
+/// GATT). O scan original filtrava com `scanForPeripherals(withServices: [serviceUUID])`
+/// usando esse mesmo UUID de 128 bits, e por isso nunca achava nada: `didDiscover`
+/// nunca era chamado, e a tela ficava em "scanning" indefinidamente.
+///
+/// Reanalisando o `btsnoop_hci.log` real byte a byte (não só o relatório), o painel
+/// (endereço BLE `DD:0D:30:03:BD:B5`) na verdade anuncia:
+///   - Nome local: `WSB_EC_BDB5` (mesmo nome que aparece em Configurações → "Connect
+///     Bluetooth" no app oficial — confirmado também numa captura de tela real).
+///   - UUID de serviço de 16 bits: `6967` (não é um UUID oficial da Bluetooth SIG, só
+///     um valor arbitrário que esse chip usa no advertisement — comum em módulos BLE
+///     chineses baratos).
+/// Por isso o scan agora filtra por esse UUID de 16 bits (`advertisedServiceUUID`), com
+/// um fallback pra escanear sem filtro nenhum e casar pelo prefixo do nome, caso o
+/// UUID de advertisement mude de firmware pra firmware.
 @MainActor
 public final class BLEManager: NSObject, ObservableObject {
 
@@ -26,7 +41,15 @@ public final class BLEManager: NSObject, ObservableObject {
         case disconnected(reason: String?)
     }
 
-    // UUIDs confirmados na captura real
+    /// UUID de 16 bits visto no advertisement/scan-response real (btsnoop_hci.log) —
+    /// é o que usamos pra filtrar o scan. Diferente do UUID de 128 bits do serviço GATT
+    /// (só aparece depois de já estar conectado).
+    static let advertisedServiceUUID = CBUUID(string: "6967")
+    /// Nome local visto no mesmo advertisement e confirmado em Configurações do app
+    /// oficial ("Connect Bluetooth: WSB_EC_BDB5") — usado como fallback de correspondência
+    /// caso o scan sem filtro de UUID seja necessário.
+    static let expectedNamePrefix = "WSB_EC_"
+    // UUIDs GATT confirmados na captura real (usados só depois de conectar)
     static let serviceUUID = CBUUID(string: "0000b360-d6d8-c7ec-bdf0-eab1bfc6bcbc")
     static let characteristicUUID = CBUUID(string: "0000b362-d6d8-c7ec-bdf0-eab1bfc6bcbc")
 
@@ -42,6 +65,18 @@ public final class BLEManager: NSObject, ObservableObject {
     private var writeCharacteristic: CBCharacteristic?
     private let assembler = ECPFrameAssembler()
     private var handshakeTimer: Timer?
+    /// Timer de fallback: se depois de X segundos filtrando pelo UUID de 16 bits
+    /// (`advertisedServiceUUID`) nada aparecer, reescaneia sem filtro nenhum e casa
+    /// pelo prefixo do nome (`expectedNamePrefix`). Existe pra cobrir o caso de uma
+    /// variante de firmware que anuncie um UUID diferente.
+    private var fallbackScanTimer: Timer?
+    /// true depois que já demos `stopScan()`/conectamos, pra não disparar o fallback
+    /// à toa se o achado já aconteceu bem na hora.
+    private var didFindPeripheral = false
+    /// true enquanto o scan atual está filtrando por `advertisedServiceUUID` (fase 1);
+    /// false depois que caiu pro fallback sem filtro (fase 2), quando passamos a exigir
+    /// o match por prefixo de nome em vez de confiar no filtro do CoreBluetooth.
+    private var isUUIDFilteredScan = false
 
     /// Identificador estável do celular, mandado no COMMAND_EC_BTP_CLIENT_INFO (48).
     /// Gerar uma vez e persistir (ex.: UserDefaults) em vez de recriar a cada sessão.
@@ -56,10 +91,30 @@ public final class BLEManager: NSObject, ObservableObject {
     public func startScan() {
         guard centralManager.state == .poweredOn else { return }
         state = .scanning
-        centralManager.scanForPeripherals(withServices: [Self.serviceUUID], options: nil)
+        didFindPeripheral = false
+        isUUIDFilteredScan = true
+        // Fase 1: filtra pelo UUID de 16 bits realmente visto no advertisement (6967).
+        // Diferente do bug antigo, isso NÃO usa o UUID de 128 bits do serviço GATT
+        // (esse só existe depois de conectar — ver comentário da classe).
+        centralManager.scanForPeripherals(withServices: [Self.advertisedServiceUUID], options: nil)
+
+        // Fase 2 (fallback): se em ~6s a fase 1 não achou nada — por exemplo, uma
+        // variante de firmware que anuncie um UUID diferente — reescaneia sem filtro
+        // nenhum e casa pelo prefixo do nome local (WSB_EC_) em didDiscover.
+        fallbackScanTimer?.invalidate()
+        fallbackScanTimer = Timer.scheduledTimer(withTimeInterval: 6.0, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, !self.didFindPeripheral else { return }
+                self.isUUIDFilteredScan = false
+                self.centralManager.stopScan()
+                self.centralManager.scanForPeripherals(withServices: nil, options: nil)
+            }
+        }
     }
 
     public func disconnect() {
+        fallbackScanTimer?.invalidate()
+        fallbackScanTimer = nil
         handshakeTimer?.invalidate()
         handshakeTimer = nil
         if let peripheral = panelPeripheral {
@@ -109,7 +164,20 @@ extension BLEManager: CBCentralManagerDelegate {
 
     public nonisolated func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral,
                                             advertisementData: [String: Any], rssi RSSI: NSNumber) {
+        let name = (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? peripheral.name
+        // Se chegou aqui via scan com filtro (fase 1, [advertisedServiceUUID]), já é um
+        // match garantido pelo próprio CoreBluetooth. Se chegou via scan sem filtro
+        // (fase 2, fallback), só aceitamos se o nome bater com o prefixo esperado —
+        // senão ficaríamos conectando em qualquer periférico BLE por perto.
+        let matchedByName = name?.hasPrefix(Self.expectedNamePrefix) ?? false
         Task { @MainActor in
+            guard !didFindPeripheral else { return }
+            let accepted = isUUIDFilteredScan || matchedByName
+            FrameLogger.shared.logDiscovery(name: name, rssi: RSSI.intValue, matchedFilter: accepted)
+            guard accepted else { return }
+            didFindPeripheral = true
+            fallbackScanTimer?.invalidate()
+            fallbackScanTimer = nil
             centralManager.stopScan()
             panelPeripheral = peripheral
             peripheral.delegate = self
