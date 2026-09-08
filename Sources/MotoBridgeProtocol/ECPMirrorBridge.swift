@@ -18,7 +18,9 @@ public enum ECPMirrorBridge {
 
     /// Monta o frame de identificação mandado assim que a conexão TCP abre. Payload real
     /// capturado: `{"phoneType":"Android","packageName":"net.easyconn.easyride.wws"}`,
-    /// respondido pelo painel com `{"status": true}` antes de fechar a conexão.
+    /// respondido pelo painel com um JSON de 19 bytes equivalente a `{"status": true}`
+    /// (formatado com tab/quebra de linha, igual outras respostas desse painel — ver
+    /// `ECPMirrorBridgeTests.swift`) antes de fechar a conexão.
     ///
     /// `packageName` default é o do app oficial DE PROPÓSITO: é só uma string comparada
     /// pelo painel (sem assinatura/criptografia visível na captura), e mandar o valor que

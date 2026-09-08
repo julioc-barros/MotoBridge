@@ -47,7 +47,11 @@ final class ECPMirrorBridgeTests: XCTestCase {
     }
 
     func testParseIdentityResponse_realCapture() {
-        let responseBody = Array("{\"status\": true}".utf8)
+        // Corpo real tem 19 bytes (bate com totalLen=35 do header) — formatado com
+        // tab/quebra de linha, igual outras respostas JSON desse painel (ver
+        // `ECPFrameTests.testHandshakeStatus2`), não em JSON compacto.
+        let responseBody = Array("{\n\t\"status\":\ttrue\n}".utf8)
+        XCTAssertEqual(responseBody.count, 19)
         let raw = realResponseHeader + responseBody
         XCTAssertEqual(raw.count, 35)
 
@@ -56,7 +60,7 @@ final class ECPMirrorBridgeTests: XCTestCase {
     }
 
     func testParseIdentityResponse_rejected() {
-        let raw = realResponseHeader + Array("{\"status\": false}".utf8)
+        let raw = realResponseHeader + Array("{\n\t\"status\":\tfalse\n}".utf8)
         XCTAssertEqual(ECPMirrorBridge.parseIdentityResponse(raw), false)
     }
 
