@@ -1,0 +1,70 @@
+import Foundation
+
+/// Comandos de handshake/identificação — VALIDADOS contra a captura real (seção 7 do relatório).
+public enum ECPHandshake {
+
+    /// Monta o frame COMMAND_EC_BTP_CLIENT_INFO (48).
+    /// Payload real capturado: `{"phoneType":0,"phoneID":"<uuid>"}`
+    public static func buildClientInfo(phoneType: Int = 0, phoneID: String) throws -> [UInt8] {
+        let json = "{\"phoneType\":\(phoneType),\"phoneID\":\"\(phoneID)\"}"
+        return try ECPFrame.build(command: ECPCommand.ecBtpClientInfo, payload: Array(json.utf8))
+    }
+
+    /// Monta o frame de ping/keepalive COMMAND_CONN_HANDSHAKE (80) — payload vazio.
+    /// É exatamente o que o app oficial manda periodicamente pra checar status da conexão.
+    public static func buildHandshakePing() throws -> [UInt8] {
+        try ECPFrame.build(command: ECPCommand.connHandshake, payload: [])
+    }
+
+    public struct HandshakeStatus {
+        public let status: Int
+    }
+
+    /// Faz o parse da resposta do painel ao ping (comando 80, payload JSON `{"status": N}`).
+    /// Valores observados na captura real: -1 (não conectado/handshake pendente) e 2 (conectado).
+    public static func parseHandshakeStatus(_ payload: [UInt8]) -> HandshakeStatus? {
+        let text = String(decoding: payload, as: UTF8.self)
+        guard let data = text.data(using: .utf8) else { return nil }
+        struct Wire: Decodable { let status: Int }
+        guard let wire = try? JSONDecoder().decode(Wire.self, from: data) else { return nil }
+        return HandshakeStatus(status: wire.status)
+    }
+}
+
+/// Comandos 82/83, descobertos na captura real — a ponte WiFi usada pelo modo mirror.
+/// Um cliente focado só em navegação/telemetria pode ignorar esses dois comandos por completo.
+public enum ECPWifiBridge {
+    public struct APInfo {
+        public let auth: String
+        public let ssid: String
+        public let pwd: String
+        public let ip: String?
+    }
+
+    /// Comando 82, P2C: credenciais do hotspot que o celular sobe pra moto conectar.
+    public static func buildAPInfo(_ info: APInfo) throws -> [UInt8] {
+        var fields = ["\"auth\":\"\(info.auth)\""]
+        if let ip = info.ip { fields.append("\"ip\":\"\(ip)\"") }
+        fields.append("\"mac\":\"\"")
+        fields.append("\"pwd\":\"\(info.pwd)\"")
+        fields.append("\"ssid\":\"\(info.ssid)\"")
+        let json = "{" + fields.joined(separator: ",") + "}"
+        return try ECPFrame.build(command: ECPCommand.wifiBridgeInfo, payload: Array(json.utf8))
+    }
+
+    public struct NetworkInterface {
+        public let name: String
+        public let ip: String
+        public let mask: String
+    }
+
+    /// Comando 83, C2P: a moto reporta a interface de rede que conseguiu configurar no AP do celular.
+    public static func parseNetworkInterfaceReport(_ payload: [UInt8]) -> [NetworkInterface]? {
+        let text = String(decoding: payload, as: UTF8.self)
+        guard let data = text.data(using: .utf8) else { return nil }
+        struct WireIface: Decodable { let name: String; let ip: String; let mask: String }
+        struct Wire: Decodable { let cnt: Int; let data: [WireIface] }
+        guard let wire = try? JSONDecoder().decode(Wire.self, from: data) else { return nil }
+        return wire.data.map { NetworkInterface(name: $0.name, ip: $0.ip, mask: $0.mask) }
+    }
+}

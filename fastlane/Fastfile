@@ -1,0 +1,41 @@
+# Fastlane pra gerar um build assinado e subir direto no TestFlight, sem precisar de
+# Mac local. Requer conta Apple Developer paga (US$99/ano) e os secrets do repositório
+# — ver README.md, seção "Gerar um .ipa instalável". Sem isso configurado, use apenas
+# o job "build-ios" do workflow (compila sem assinar, só pra checar erro de compilação).
+
+default_platform(:ios)
+
+platform :ios do
+  desc "Compila, assina (App Store) e sobe pro TestFlight"
+  lane :beta do
+    api_key = app_store_connect_api_key(
+      key_id: ENV["ASC_KEY_ID"],
+      issuer_id: ENV["ASC_ISSUER_ID"],
+      key_content: ENV["APP_STORE_CONNECT_API_KEY"],
+      is_key_content_base64: true
+    )
+
+    # match cuida de certificado + provisioning profile automaticamente, guardando
+    # tudo criptografado num repo git separado (MATCH_GIT_URL). Na primeira execução
+    # rode localmente (ou num job manual) com readonly: false pra gerar o certificado;
+    # depois disso o CI normal usa sempre readonly: true.
+    match(
+      type: "appstore",
+      api_key: api_key,
+      readonly: true
+    )
+
+    build_app(
+      project: "MotoBridge.xcodeproj",
+      scheme: "MotoBridge",
+      export_method: "app-store",
+      output_directory: "build",
+      output_name: "MotoBridge.ipa"
+    )
+
+    upload_to_testflight(
+      api_key: api_key,
+      skip_waiting_for_build_processing: true
+    )
+  end
+end

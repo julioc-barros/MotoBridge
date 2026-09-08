@@ -1,0 +1,70 @@
+name: MotoBridge CI
+
+# Roda inteiramente na nuvem (runners da GitHub) — não precisa de um Mac próprio.
+# 1) "test-protocol" valida a camada ECPFrame/ECPCommand/etc. (Linux, rápido, todo push).
+# 2) "build-ios" gera o projeto Xcode via XcodeGen e compila o app pra iOS num runner
+#    macOS hospedado, sem assinatura (só valida que compila). Pra gerar um .ipa
+#    instalável de verdade, veja o job manual "archive-ipa" e o README.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test-protocol:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: swift-actions/setup-swift@v2
+        with:
+          swift-version: "5.9"
+      - name: swift test (MotoBridgeProtocol)
+        run: swift test
+
+  build-ios:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Instalar XcodeGen
+        run: brew install xcodegen
+      - name: Gerar projeto Xcode
+        run: xcodegen generate
+      - name: Build (sem assinatura, só valida compilação)
+        run: |
+          xcodebuild -project MotoBridge.xcodeproj \
+            -scheme MotoBridge \
+            -destination "generic/platform=iOS" \
+            CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
+            build
+
+  # Job manual — só roda quando disparado à mão (Actions -> Run workflow) e só depois
+  # que os secrets de assinatura estiverem configurados no repositório (ver README,
+  # seção "Gerar um .ipa instalável"). Assina, gera o .ipa e sobe pro TestFlight —
+  # esse é o caminho pra instalar no iPhone sem precisar de Mac.
+  deploy-testflight:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Instalar XcodeGen
+        run: brew install xcodegen
+      - name: Gerar projeto Xcode
+        run: xcodegen generate
+      - name: Instalar Fastlane
+        run: gem install fastlane
+      - name: Archive + Export IPA + Upload TestFlight
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          APP_STORE_CONNECT_API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
+          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+          MATCH_GIT_URL: ${{ secrets.MATCH_GIT_URL }}
+          MATCH_GIT_BASIC_AUTHORIZATION: ${{ secrets.MATCH_GIT_BASIC_AUTHORIZATION }}
+        run: fastlane ios beta
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MotoBridge-ipa
+          path: build/MotoBridge.ipa

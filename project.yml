@@ -1,0 +1,45 @@
+name: MotoBridge
+
+options:
+  bundleIdPrefix: com.jcbarros.motobridge
+  deploymentTarget:
+    iOS: "16.0"
+
+packages:
+  MotoBridgeProtocol:
+    path: .
+
+targets:
+  MotoBridge:
+    type: application
+    platform: iOS
+    sources:
+      - path: iOSApp
+    dependencies:
+      - package: MotoBridgeProtocol
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.jcbarros.motobridge
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.9"
+        TARGETED_DEVICE_FAMILY: "1" # só iPhone
+        # Assinatura automática — o CI/Fastlane preenche DEVELOPMENT_TEAM via env var.
+        CODE_SIGN_STYLE: Automatic
+    info:
+      path: iOSApp/Info.plist
+      properties:
+        UILaunchScreen: {}
+        UIBackgroundModes:
+          - bluetooth-central
+        NSBluetoothAlwaysUsageDescription: >
+          O MotoBridge usa Bluetooth pra se conectar ao painel da moto e trocar
+          dados de navegação/telemetria.
+        NSBluetoothPeripheralUsageDescription: >
+          O MotoBridge usa Bluetooth pra se conectar ao painel da moto.
+        NSLocationWhenInUseUsageDescription: >
+          O MotoBridge usa sua localização pra calcular a rota e mandar a
+          navegação turn-by-turn pro painel da moto.
+        NSLocationAlwaysAndWhenInUseUsageDescription: >
+          O MotoBridge usa sua localização pra navegação turn-by-turn, inclusive
+          com a tela bloqueada durante o trajeto.

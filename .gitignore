@@ -1,0 +1,13 @@
+# Xcode / build artifacts (regenerados pelo XcodeGen + xcodebuild, não versionar)
+*.xcodeproj/
+*.xcworkspace/
+.build/
+.swiftpm/
+DerivedData/
+build/
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# macOS
+.DS_Store
