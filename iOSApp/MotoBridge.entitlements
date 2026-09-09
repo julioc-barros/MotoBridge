@@ -10,5 +10,12 @@
 	     de que precisa de conta Apple Developer paga. Ver ESTADO_DO_PROJETO.md. -->
 	<key>com.apple.developer.networking.HotspotConfiguration</key>
 	<true/>
+	<!-- Confirmado em 2026-09-08 (7º teste de campo): TODAS as 33 tentativas de
+	     `apply()` falharam com "internal error" (NEHotspotConfigurationError.internal) —
+	     a causa mais comum documentada pela Apple pra esse erro específico é entitlement
+	     incompleta. Adicionando essa segunda entitlement (recomendada junto da de cima)
+	     como tentativa de correção antes de assumir que precisa de conta paga. -->
+	<key>com.apple.developer.networking.wifi-info</key>
+	<true/>
 </dict>
 </plist>

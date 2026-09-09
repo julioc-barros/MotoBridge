@@ -25,6 +25,12 @@ public final class MirrorBridgeClient: ObservableObject {
     @Published public private(set) var status: Status = .idle
 
     private var connection: NWConnection?
+    /// Cancela e loga como TIMEOUT se a conexão nunca sair de `.waiting`/`.connecting` —
+    /// adicionado em 2026-09-08 porque o log do 7º teste de campo mostrou 6 tentativas de
+    /// conectar num IP inalcançável (192.168.13.1) sem NENHUMA linha de log depois de
+    /// "conectando": o `default: break` do switch abaixo engolia o estado `.waiting`
+    /// silenciosamente, e sem esse timer a NWConnection podia ficar pendurada pra sempre.
+    private var timeoutWorkItem: DispatchWorkItem?
 
     public init() {}
 
@@ -41,13 +47,32 @@ public final class MirrorBridgeClient: ObservableObject {
         let conn = NWConnection(host: endpoint, port: port, using: params)
         connection = conn
 
+        let timeout = DispatchWorkItem { [weak self] in
+            Task { @MainActor in
+                guard let self, self.connection === conn else { return }
+                FrameLogger.shared.logMirror(direction: .rx, text: "TIMEOUT: sem resposta de \(ip):\(ECPMirrorBridge.port) em 6s (status atual: \(self.status))")
+                self.status = .failed("timeout (6s) esperando \(ip)")
+                conn.cancel()
+                self.connection = nil
+            }
+        }
+        timeoutWorkItem = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6, execute: timeout)
+
         conn.stateUpdateHandler = { [weak self] newState in
             Task { @MainActor in
                 guard let self, self.connection === conn else { return }
                 switch newState {
                 case .ready:
+                    self.timeoutWorkItem?.cancel()
                     self.sendIdentityFrame()
+                case .waiting(let error):
+                    // Antes não logava nada aqui — a conexão ficava presa nesse estado sem
+                    // deixar rastro. Continua esperando (não cancela sozinho); o timeout de
+                    // 6s acima cobre o caso de nunca sair daqui.
+                    FrameLogger.shared.logMirror(direction: .rx, text: "aguardando (waiting): \(error.localizedDescription)")
                 case .failed(let error):
+                    self.timeoutWorkItem?.cancel()
                     // Confirmado em 3 capturas reais (app oficial + MotoBridge 2x): o painel
                     // SEMPRE fecha essa conexão com RST logo depois de responder o identity
                     // check — isso é comportamento normal do protocolo, não uma falha. Se já
@@ -66,7 +91,9 @@ public final class MirrorBridgeClient: ObservableObject {
                         FrameLogger.shared.logMirror(direction: .rx, text: "falhou: \(error.localizedDescription)")
                     }
                 case .cancelled:
-                    break
+                    self.timeoutWorkItem?.cancel()
+                case .preparing:
+                    FrameLogger.shared.logMirror(direction: .tx, text: "preparando conexão (resolvendo rota/DNS)...")
                 default:
                     break
                 }
@@ -76,6 +103,8 @@ public final class MirrorBridgeClient: ObservableObject {
     }
 
     public func disconnect() {
+        timeoutWorkItem?.cancel()
+        timeoutWorkItem = nil
         connection?.cancel()
         connection = nil
     }

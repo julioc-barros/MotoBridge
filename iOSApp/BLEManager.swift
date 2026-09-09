@@ -2,6 +2,7 @@ import Foundation
 import CoreBluetooth
 import Combine
 import NetworkExtension
+import UIKit
 import MotoBridgeProtocol
 
 /// Gerencia a conexão BLE com o painel da Urban 150.
@@ -103,10 +104,65 @@ public final class BLEManager: NSObject, ObservableObject {
     /// Gerar uma vez e persistir (ex.: UserDefaults) em vez de recriar a cada sessão.
     public var phoneID: String
 
+    /// Task estendida do iOS pra sobreviver um pouco mais em background — adicionado em
+    /// 2026-09-08 porque o teste que o usuário vai fazer a seguir (trocar pro app
+    /// Ajustes/Wi-Fi mantendo o MotoBridge conectado) manda o app pro background bem na
+    /// hora em que mais importa o keepalive (Timer com cmd80) continuar rodando. Sem
+    /// isso, o iOS pode suspender o app quase imediatamente e a BLE cai sozinha — o que já
+    /// bateu com os "connection has timed out unexpectedly" vistos nos logs anteriores.
+    private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+
     public init(phoneID: String) {
         self.phoneID = phoneID
         super.init()
         centralManager = CBCentralManager(delegate: self, queue: nil)
+        observeAppLifecycle()
+        NetworkDiagnostics.shared.start()
+    }
+
+    /// Loga toda transição de foreground/background e pede tempo extra de execução ao
+    /// entrar em background — ver comentário de `backgroundTask` acima. Não é garantia de
+    /// que o BLE sobrevive (o iOS pode revogar antes dos ~30s típicos), mas dá visibilidade
+    /// exata, no log exportado, de quando o app foi suspenso — informação que faltava nos
+    /// testes de campo anteriores pra diferenciar "painel não responde" de "app foi
+    /// suspenso pelo iOS".
+    private func observeAppLifecycle() {
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                FrameLogger.shared.logEvent("app foi para background — estado BLE atual: \(self.state)")
+                self.beginBackgroundTask()
+            }
+        }
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                FrameLogger.shared.logEvent("app voltou pro foreground — estado BLE atual: \(self.state)")
+                self.endBackgroundTask()
+            }
+        }
+    }
+
+    private func beginBackgroundTask() {
+        guard backgroundTask == .invalid else { return }
+        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "motobridge-ble-keepalive") { [weak self] in
+            Task { @MainActor in
+                FrameLogger.shared.logEvent("background task EXPIROU (iOS revogou o tempo extra) — keepalive BLE pode parar agora")
+                self?.endBackgroundTask()
+            }
+        }
+        let remaining = UIApplication.shared.backgroundTimeRemaining
+        FrameLogger.shared.logEvent("background task iniciada — tempo estimado restante: \(remaining)s")
+    }
+
+    private func endBackgroundTask() {
+        guard backgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTask)
+        backgroundTask = .invalid
     }
 
     public func startScan() {
@@ -177,7 +233,13 @@ public final class BLEManager: NSObject, ObservableObject {
         NEHotspotConfigurationManager.shared.apply(configuration) { [weak self] error in
             Task { @MainActor in
                 if let error {
-                    FrameLogger.shared.logEvent("FALHA ao entrar no AP do painel (\(info.ssid)): \(error.localizedDescription)")
+                    // Loga também code/domain crus do NSError, não só localizedDescription —
+                    // adicionado em 2026-09-08 porque "internal error" (NEHotspotConfigurationError
+                    // .internal, code 8) só ficou claro depois de inspecionar o NSError bruto no
+                    // 7º teste; com isso no log, futuras tentativas não dependem de reproduzir e
+                    // debugar de novo se o erro mudar (ex.: pra "invalid" após a 2ª entitlement).
+                    let nsError = error as NSError
+                    FrameLogger.shared.logEvent("FALHA ao entrar no AP do painel (\(info.ssid)): \(error.localizedDescription) [domain=\(nsError.domain) code=\(nsError.code)]")
                     // Deixa tentar de novo no próximo cmd80 com status=1, já que essa
                     // tentativa não teve sucesso.
                     self?.didAttemptPanelWifiJoin = false

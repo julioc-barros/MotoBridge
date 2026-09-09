@@ -137,7 +137,11 @@ public final class FrameLogger: ObservableObject {
             "",
         ]
         for entry in entries {
-            let cmdPart = entry.command.map { String(format: "cmd=%d(0x%02X) %@", $0, $0, entry.commandName) } ?? "raw"
+            // Corrigido em 2026-09-08: antes caía sempre em "raw" quando `command` era nil,
+            // o que escondia o `commandName` real (ex.: "mirror-bridge") — linhas do
+            // identity-check TCP saíam idênticas a bytes crus da BLE ("TX raw"/"RX raw"),
+            // impossível de distinguir numa análise do log exportado.
+            let cmdPart = entry.command.map { String(format: "cmd=%d(0x%02X) %@", $0, $0, entry.commandName) } ?? entry.commandName
             lines.append("[\(formatter.string(from: entry.timestamp))] \(entry.direction.rawValue) \(cmdPart): \(entry.hex)")
         }
         return lines.joined(separator: "\n")
