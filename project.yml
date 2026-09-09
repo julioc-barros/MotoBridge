@@ -49,3 +49,6 @@ targets:
         NSLocationAlwaysAndWhenInUseUsageDescription: >
           O MotoBridge usa sua localização pra navegação turn-by-turn, inclusive
           com a tela bloqueada durante o trajeto.
+        NSLocalNetworkUsageDescription: >
+          O MotoBridge abre conexões na rede local (WiFi/hotspot) pra trocar dados
+          de navegação e mirror de tela com o painel da moto.

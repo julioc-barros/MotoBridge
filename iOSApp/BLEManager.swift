@@ -197,6 +197,7 @@ public final class BLEManager: NSObject, ObservableObject {
         didOfferWifiBridge = false
         didAttemptPanelWifiJoin = false
         mirrorBridge.disconnect()
+        MirrorStreamListener.shared.stop()
         if let peripheral = panelPeripheral {
             centralManager.cancelPeripheralConnection(peripheral)
         }
@@ -401,6 +402,9 @@ extension BLEManager: CBPeripheralDelegate {
                 if frame.command == ECPCommand.networkInterfaceReport,
                    let ifaces = ECPWifiBridge.parseNetworkInterfaceReport(frame.payload),
                    let ip = ifaces.first(where: { !$0.ip.isEmpty && $0.ip != "0.0.0.0" })?.ip {
+                    // Abre 10920/10921/10922 ANTES do identity check terminar — ver
+                    // MirrorStreamListener.swift e ESTADO_DO_PROJETO.md seção 7.2.
+                    MirrorStreamListener.shared.start()
                     mirrorBridge.connect(toPanelIP: ip)
                 }
                 // Teste experimental (2026-09-08): ecoar cmd 89 de volta — ver ECPHandshake.swift
