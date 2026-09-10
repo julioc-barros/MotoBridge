@@ -26,6 +26,58 @@ public final class MirrorStreamListener {
         let port: UInt16
     }
 
+    /// `CmdBaseHead` (classe `net.easyconn.carman.sdk_communication.i` no APK decompilado):
+    /// struct fixo de 16 bytes little-endian usado na porta 10922 (Pxc) — e, pelo que o
+    /// decompilado sugere, também nas 10920/10921 depois que viram canal de dados.
+    /// type(0-3) / length(4-7, = 16 + tamanho do body) / checksum(8-11, = length XOR type) /
+    /// reserved(12-15, não usado). O painel manda um "hello" com type=65536 (0x10000) e
+    /// length=16 (sem body); a resposta esperada (achado no método `h0.c.a()`) é o MESMO
+    /// header com `type` incrementado em 1 — é isso que libera a thread `b1` ("-C2P") do
+    /// lado do painel pra seguir mandando comandos no mesmo socket.
+    private struct CmdBaseHead {
+        let type: UInt32
+        let length: UInt32
+        let checksum: UInt32
+        let reserved: UInt32
+
+        /// Só decodifica os 16 primeiros bytes — sobra (se houver) é responsabilidade de quem chamar.
+        static func parse(_ data: Data) -> CmdBaseHead? {
+            guard data.count >= 16 else { return nil }
+            let bytes = [UInt8](data.prefix(16))
+            func le32(_ offset: Int) -> UInt32 {
+                UInt32(bytes[offset]) | (UInt32(bytes[offset + 1]) << 8) | (UInt32(bytes[offset + 2]) << 16) | (UInt32(bytes[offset + 3]) << 24)
+            }
+            let type = le32(0)
+            let length = le32(4)
+            let checksum = le32(8)
+            let reserved = le32(12)
+            guard (length ^ type) == checksum else { return nil }
+            return CmdBaseHead(type: type, length: length, checksum: checksum, reserved: reserved)
+        }
+
+        func encoded() -> Data {
+            var bytes = [UInt8]()
+            bytes.reserveCapacity(16)
+            func appendLE32(_ v: UInt32) {
+                bytes.append(UInt8(v & 0xFF))
+                bytes.append(UInt8((v >> 8) & 0xFF))
+                bytes.append(UInt8((v >> 16) & 0xFF))
+                bytes.append(UInt8((v >> 24) & 0xFF))
+            }
+            appendLE32(type)
+            appendLE32(length)
+            appendLE32(checksum)
+            appendLE32(reserved)
+            return Data(bytes)
+        }
+
+        /// Monta o ack do "hello": mesmo header, `type` + 1, checksum recalculado.
+        static func ack(for hello: CmdBaseHead) -> CmdBaseHead {
+            let newType = hello.type &+ 1
+            return CmdBaseHead(type: newType, length: hello.length, checksum: hello.length ^ newType, reserved: 0)
+        }
+    }
+
     /// Nomes/portas conforme identificados no decompilado (ver seção 7.2 do
     /// ESTADO_DO_PROJETO.md) — `t0.I0` (ctrl=10921, data=10920) e `h0.y` (10922).
     private static let channels: [Channel] = [
@@ -126,6 +178,7 @@ public final class MirrorStreamListener {
                     let preview = bytes.prefix(64).map { String(format: "%02X", $0) }.joined(separator: " ")
                     let suffix = bytes.count > 64 ? " ...(+\(bytes.count - 64) bytes)" : ""
                     FrameLogger.shared.logEvent("MirrorStream[\(channel.label):\(channel.port)] RX \(bytes.count) bytes: \(preview)\(suffix)")
+                    self.handlePayload(data, on: connection, channel: channel)
                 }
                 if let error {
                     FrameLogger.shared.logEvent("MirrorStream[\(channel.label):\(channel.port)]: erro na leitura — \(error.localizedDescription)")
@@ -138,5 +191,36 @@ public final class MirrorStreamListener {
                 self.receive(on: connection, channel: channel)
             }
         }
+    }
+
+    /// Trata o `CmdBaseHead` de 16 bytes recebido (hoje só visto na 10922/Pxc, mas o
+    /// parsing é genérico caso 10920/10921 comecem a mandar algo no mesmo formato).
+    /// Se for o "hello" (type=65536, sem body), responde com o ack (type+1) — ver
+    /// comentário do `CmdBaseHead` acima e ESTADO_DO_PROJETO.md seção 7.2/7.3.
+    /// Qualquer outra coisa só é logada por enquanto (ainda não sabemos decodificar os
+    /// comandos de negócio que viriam depois, na thread `b1`/"-C2P" do app oficial).
+    private func handlePayload(_ data: Data, on connection: NWConnection, channel: Channel) {
+        guard let header = CmdBaseHead.parse(data) else {
+            FrameLogger.shared.logEvent("MirrorStream[\(channel.label):\(channel.port)]: payload não bate com CmdBaseHead (16B, checksum=length^type) — ignorando")
+            return
+        }
+        FrameLogger.shared.logEvent("MirrorStream[\(channel.label):\(channel.port)]: CmdBaseHead type=\(header.type) length=\(header.length) checksum=\(header.checksum)")
+        guard header.type == 65536, header.length == 16 else {
+            FrameLogger.shared.logEvent("MirrorStream[\(channel.label):\(channel.port)]: header reconhecido mas não é o hello esperado (type=65536) — não respondendo")
+            return
+        }
+        let ack = CmdBaseHead.ack(for: header)
+        let ackData = ack.encoded()
+        connection.send(content: ackData, completion: .contentProcessed { [weak self] error in
+            Task { @MainActor in
+                guard self != nil else { return }
+                if let error {
+                    FrameLogger.shared.logEvent("MirrorStream[\(channel.label):\(channel.port)]: erro ao mandar ack — \(error.localizedDescription)")
+                } else {
+                    let hex = [UInt8](ackData).map { String(format: "%02X", $0) }.joined(separator: " ")
+                    FrameLogger.shared.logEvent("MirrorStream[\(channel.label):\(channel.port)]: ack enviado (type=\(ack.type)) — \(hex)")
+                }
+            }
+        })
     }
 }
