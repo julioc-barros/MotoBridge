@@ -69,6 +69,22 @@ public enum ECPNavigation {
         try ECPFrame.build(command: ECPCommand.navigate, payload: [Status.ended.rawValue])
     }
 
+    /// EXPERIMENTAL — cmd 5 (`COMMAND_GUIDE`), 2026-09-10.
+    ///
+    /// Achado no teste de campo: o painel manda o cmd 20 (turn-by-turn) sem erro, mas fica
+    /// preso na tela de QR o tempo todo — nenhuma mudança visual. `COMMAND_GUIDE=5` existe em
+    /// `PacketCommand.java` mas NÃO tem nenhum call site no subconjunto decompilado disponível
+    /// (15 arquivos trimados — falta a classe orquestradora que decide quando chamar cada
+    /// builder). Ou seja: **payload e até a própria existência de uso real são um palpite**,
+    /// baseado só no nome do comando (entre WEATHER/LOCATION/THEME e o próprio NAVIGATE) e na
+    /// hipótese de que o cmd 20 é só um FEED de dados pra uma tela de guia que precisa ser
+    /// aberta por outro comando antes. Payload escolhido (1 byte, 1=liga/0=desliga) por analogia
+    /// com o padrão de status de 1 byte já confirmado no NAVI_END. Ver ESTADO_DO_PROJETO.md
+    /// seção 7.9 antes de mexer — isso é uma tentativa a ser validada em campo, não um fato.
+    public static func buildGuideFrame(active: Bool) throws -> [UInt8] {
+        try ECPFrame.build(command: ECPCommand.guide, payload: [active ? 1 : 0])
+    }
+
     /// Réplica de `PacketBuilder_rl_d.n()`: converte segundos restantes num horário de
     /// chegada (hora local atual + segundos), retornando (hora, minuto) do relógio.
     /// Retorna (0, 0) se `remainTimeSeconds == 0` (equivalente ao `iArrN == null` do original).

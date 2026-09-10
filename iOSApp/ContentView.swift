@@ -270,6 +270,7 @@ private struct ExportedLog: Identifiable {
 }
 
 private struct DebugTab: View {
+    @EnvironmentObject private var ble: BLEManager
     @ObservedObject private var logger = FrameLogger.shared
     @State private var exportedLog: ExportedLog?
     @State private var markerText: String = ""
@@ -296,6 +297,87 @@ private struct DebugTab: View {
                          + "perde o teste todo.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
+                }
+                Section("Testes experimentais (painel) — 2026-09-10") {
+                    Text("Manda comandos isolados, sem precisar de rota GPS real — pra testar "
+                         + "em segundos, parado do lado da moto, se ALGUMA coisa muda na tela "
+                         + "do painel. Ver ESTADO_DO_PROJETO.md seção 7.9. Toque um botão, "
+                         + "observe o painel por ~2-3s, e marque acima o que viu.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Button("Guide ON (cmd 5, experimental)") {
+                        sendExperimental(try? ECPNavigation.buildGuideFrame(active: true),
+                                          marker: "TESTE: guide ON (cmd5) enviado")
+                    }
+                    Button("Guide OFF (cmd 5, experimental)") {
+                        sendExperimental(try? ECPNavigation.buildGuideFrame(active: false),
+                                          marker: "TESTE: guide OFF (cmd5) enviado")
+                    }
+                    Button("NaviInfo de teste (cmd 20, dados fake)") {
+                        let info = ECPNavigation.NaviInfo(
+                            status: .navigating, crossCode: 1, crossDestDis: 100,
+                            roadName: "TESTE MOTOBRIDGE", speedKmh: 42, remainDis: 1234,
+                            remainTimeSeconds: 300
+                        )
+                        sendExperimental(try? ECPNavigation.buildFrame(info),
+                                          marker: "TESTE: NaviInfo fake (cmd20) enviado")
+                    }
+                    Button("Fim de navegação (NAVI_END, isolado)") {
+                        sendExperimental(try? ECPNavigation.buildEndNavigationFrame(),
+                                          marker: "TESTE: NAVI_END isolado enviado")
+                    }
+                    if ble.state != .connected {
+                        Text("Conecte no painel primeiro (aba Conexão) — os botões acima não "
+                             + "fazem nada sem uma conexão BLE ativa.")
+                            .font(.footnote)
+                            .foregroundStyle(.orange)
+                    }
+                }
+                Section("Roadmap: clima / altitude / GPS (cmd 2/86, 7, 87) — 2026-09-10") {
+                    Text("Payload byte-exato do decompilado (`PacketBuilder_rl_d`), mas NUNCA "
+                         + "testado contra o painel real. Valores fixos só pra ver se o painel "
+                         + "reage a algo — não representam dado real ainda. Ver "
+                         + "ESTADO_DO_PROJETO.md seção 9.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Button("Clima de teste (cmd 2)") {
+                        let info = ECPWeather.WeatherInfo(
+                            name: "Ensolarado", typeCode: 1, windLevel: 2, windDirection: 3,
+                            temperature: 28, humidity: 60
+                        )
+                        sendExperimental(try? ECPWeather.buildFrame(info),
+                                          marker: "TESTE: clima (cmd2) enviado")
+                    }
+                    Button("Clima de teste — variante update (cmd 86)") {
+                        let info = ECPWeather.WeatherInfo(
+                            name: "Ensolarado", typeCode: 1, windLevel: 2, windDirection: 3,
+                            temperature: 28, humidity: 60
+                        )
+                        sendExperimental(try? ECPWeather.buildUpdateFrame(info),
+                                          marker: "TESTE: clima update (cmd86) enviado")
+                    }
+                    Button("Altitude de teste (cmd 7, 800m)") {
+                        sendExperimental(try? ECPAltitude.buildFrame(meters: 800),
+                                          marker: "TESTE: altitude (cmd7) enviado")
+                    }
+                    Button("GPS de teste (cmd 87)") {
+                        let position = ECPGps.Position(
+                            longitude: -46.633309, latitude: -23.550520, altitude: 760,
+                            locationName: "TESTE MOTOBRIDGE"
+                        )
+                        sendExperimental(try? ECPGps.buildFrame(position),
+                                          marker: "TESTE: GPS (cmd87) enviado")
+                    }
+                    Button("Mensagem genérica de teste (cmd 85)") {
+                        sendExperimental(try? ECPGenericMessage.buildFrame("TESTE MOTOBRIDGE"),
+                                          marker: "TESTE: mensagem genérica (cmd85) enviado")
+                    }
+                    if ble.state != .connected {
+                        Text("Conecte no painel primeiro (aba Conexão) — os botões acima não "
+                             + "fazem nada sem uma conexão BLE ativa.")
+                            .font(.footnote)
+                            .foregroundStyle(.orange)
+                    }
                 }
                 Section("Marcar o que você está vendo agora") {
                     ForEach(quickMarkers, id: \.self) { marker in
@@ -357,6 +439,15 @@ private struct DebugTab: View {
                 ActivityView(activityItems: [export.url])
             }
         }
+    }
+
+    /// Manda um frame de teste isolado e já deixa uma MARCA no log com o mesmo timestamp —
+    /// facilita correlacionar depois "que botão foi apertado" com "o que mudou na tela",
+    /// sem depender só do TX cru (que mostra o comando mas não a intenção do teste).
+    private func sendExperimental(_ frame: [UInt8]?, marker: String) {
+        guard let frame else { return }
+        ble.send(frame)
+        logger.logMarker(marker)
     }
 }
 

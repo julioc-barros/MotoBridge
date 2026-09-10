@@ -51,6 +51,10 @@ final class MirrorVideoPipeline {
     private static let maxQueuedFrames = 3
     private var pendingFrames: [EncodedFrame] = []
 
+    /// Timestamp do último frame ACEITO pro encode (ver `encode(pixelBuffer:presentationTime:)`)
+    /// — usado pra jogar fora frames que a ReplayKit manda mais rápido que `targetFPS`.
+    private var lastAcceptedPresentationTime: CMTime?
+
     /// `true` assim que um keyframe entra na fila (ou logo após um flush) — controla se um
     /// P-frame pode ser enfileirado. Ver comentário em `enqueue(_:)`.
     private var hasDeliverableKeyframe = false
@@ -97,6 +101,7 @@ final class MirrorVideoPipeline {
         pendingFrames.removeAll()
         hasDeliverableKeyframe = false
         forceKeyframeOnNextEncode = true
+        lastAcceptedPresentationTime = nil
         isRunning = true
         recorder.isMicrophoneEnabled = false
         recorder.isCameraEnabled = false
@@ -147,6 +152,7 @@ final class MirrorVideoPipeline {
         cachedParameterSets = nil
         hasDeliverableKeyframe = false
         forceKeyframeOnNextEncode = false
+        lastAcceptedPresentationTime = nil
     }
 
     /// Chamado pelo handler de `REQ_RV_DATA_NEXT` (cmdType=114, porta 10920) — devolve e
@@ -212,6 +218,26 @@ final class MirrorVideoPipeline {
     private func encode(pixelBuffer: CVPixelBuffer, presentationTime: CMTime) {
         guard isRunning, let session = compressionSession else { return }
 
+        // ACHADO no log do teste de campo 2026-09-10: a ReplayKit chama esse handler no
+        // ritmo NATIVO de captura da tela (bem mais rápido que os ~20fps negociados) — o
+        // `duration`/`targetFPS` passados pro VTCompressionSession são só metadado de
+        // rate-control, não throttling de verdade. Resultado: a fila de `pendingFrames`
+        // estourava (>3 quadros) a cada ~66ms de forma sustentada (615 vezes numa sessão de
+        // 3.5min), forçando um keyframe novo quase a cada frame — cada um ~30KB em vez de
+        // inter-frames de <1KB, o que (a) destrói a razão de compressão (piora a qualidade
+        // mesmo com o fix de eviction) e (b) sobrecarrega a CPU de encode continuamente, o
+        // que é a suspeita mais forte agora pro NOVO tipo de erro visto nesse teste —
+        // `CBErrorDomain code=6` ("connection has timed out") — a app pode estar demorando
+        // demais pra atender o runloop do BLE enquanto codifica keyframe atrás de keyframe.
+        // Fix: descarta (não codifica) frames que chegam antes do intervalo nominal de
+        // `targetFPS` — a ReplayKit continua entregando rápido, a gente só ignora o excesso.
+        let duration = CMTime(value: 1, timescale: CMTimeScale(targetFPS))
+        if let last = lastAcceptedPresentationTime,
+           CMTimeCompare(CMTimeSubtract(presentationTime, last), duration) < 0 {
+            return
+        }
+        lastAcceptedPresentationTime = presentationTime
+
         let sourceWidth = CVPixelBufferGetWidth(pixelBuffer)
         let sourceHeight = CVPixelBufferGetHeight(pixelBuffer)
         guard sourceWidth > 0, sourceHeight > 0 else { return }
@@ -230,7 +256,6 @@ final class MirrorVideoPipeline {
         }
 
         var flags = VTEncodeInfoFlags()
-        let duration = CMTime(value: 1, timescale: CMTimeScale(targetFPS))
         var frameProperties: CFDictionary?
         if forceKeyframeOnNextEncode {
             frameProperties = [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary

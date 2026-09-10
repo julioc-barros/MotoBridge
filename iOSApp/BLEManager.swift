@@ -78,6 +78,18 @@ public final class BLEManager: NSObject, ObservableObject {
     /// entrar no AP dele) — uma tentativa por sessão de conexão.
     private var didAttemptPanelWifiJoin = false
 
+    /// true só quando o usuário aperta "Desconectar" de propósito — diferencia isso de
+    /// uma queda inesperada (Bug B, ver ESTADO_DO_PROJETO.md seção 7.8) pra saber se deve
+    /// tentar reconectar sozinho. Sem isso, cada desconexão no meio do teste de campo exige
+    /// o usuário parar a moto e mexer no celular pra apertar "Conectar" nde nvo — o que
+    /// pode fazer perder justamente a janela em que o painel mudaria de tela.
+    private var userInitiatedDisconnect = false
+    /// Timer do reconnect automático — 2026-09-10, ver comentário acima e `didDisconnectPeripheral`.
+    private var reconnectTimer: Timer?
+    /// Quantas vezes já reconectou sozinho nesta sessão de app — só pra aparecer no log,
+    /// ajuda a ver o padrão (ex.: "reconectou 4x em 3min" é o mesmo Bug B de sempre).
+    private var autoReconnectCount = 0
+
     /// Frames C2P (moto -> celular) já reassemblados e prontos pra quem quiser consumir
     /// (ex.: a camada de telemetria). Publicado via Combine pra não travar o BLE thread.
     public let incomingFrames = PassthroughSubject<ECPFrame.Parsed, Never>()
@@ -167,6 +179,9 @@ public final class BLEManager: NSObject, ObservableObject {
 
     public func startScan() {
         guard centralManager.state == .poweredOn else { return }
+        reconnectTimer?.invalidate()
+        reconnectTimer = nil
+        userInitiatedDisconnect = false
         state = .scanning
         didFindPeripheral = false
         isUUIDFilteredScan = true
@@ -190,6 +205,9 @@ public final class BLEManager: NSObject, ObservableObject {
     }
 
     public func disconnect() {
+        userInitiatedDisconnect = true
+        reconnectTimer?.invalidate()
+        reconnectTimer = nil
         fallbackScanTimer?.invalidate()
         fallbackScanTimer = nil
         handshakeTimer?.invalidate()
@@ -356,7 +374,24 @@ extension BLEManager: CBCentralManagerDelegate {
             handshakeTimer?.invalidate()
             handshakeTimer = nil
             writeCharacteristic = nil
+            panelPeripheral = nil
             state = .disconnected(reason: error?.localizedDescription)
+
+            // Auto-reconnect (2026-09-10): se não fomos nós que pedimos pra desconectar,
+            // tenta escanear/conectar de novo sozinho depois de 2s — ver comentário de
+            // `userInitiatedDisconnect`. Cobre tanto o Bug B (contenção de rádio durante
+            // vídeo) quanto qualquer outra queda espúria, sem depender do usuário mexer no
+            // celular no meio do teste.
+            guard !userInitiatedDisconnect else { return }
+            autoReconnectCount += 1
+            FrameLogger.shared.logEvent("auto-reconnect #\(autoReconnectCount) agendado em 2s")
+            reconnectTimer?.invalidate()
+            reconnectTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: false) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self, !self.userInitiatedDisconnect else { return }
+                    self.startScan()
+                }
+            }
         }
     }
 }

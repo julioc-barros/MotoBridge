@@ -196,6 +196,7 @@ public final class FrameLogger: ObservableObject {
         case ECPCommand.location: return "location"
         case ECPCommand.theme: return "theme"
         case ECPCommand.guide: return "guide"
+        case ECPCommand.altitude: return "altitude"
         case ECPCommand.compass: return "compass"
         case ECPCommand.navigate: return "navigate"
         case ECPCommand.phoneRing: return "phoneRing"
@@ -211,6 +212,13 @@ public final class FrameLogger: ObservableObject {
         case ECPCommand.wifiBridgeInfo: return "wifiBridgeInfo"
         case ECPCommand.networkInterfaceReport: return "networkInterfaceReport"
         case ECPCommand.deviceAuthAnnounce: return "deviceAuthAnnounce (não documentado — ver ESTADO_DO_PROJETO.md)"
+        case ECPCommand.networkExtendedClientInfo: return "networkExtendedClientInfo"
+        case ECPCommand.genericMessage: return "genericMessage"
+        case ECPCommand.weatherUpdate: return "weatherUpdate"
+        case ECPCommand.gpsPosition: return "gpsPosition"
+        case ECPCommand.licenseVerifyResult: return "licenseVerifyResult"
+        case ECPCommand.appMessageExtended: return "appMessageExtended"
+        case ECPCommand.rawPassthrough: return "rawPassthrough"
         default: return "desconhecido"
         }
     }

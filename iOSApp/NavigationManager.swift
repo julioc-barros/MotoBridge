@@ -121,6 +121,12 @@ public final class NavigationManager: NSObject, ObservableObject {
             steps = firstRoute.steps.filter { !$0.instructions.isEmpty || $0 === firstRoute.steps.last }
             currentStepIndex = 0
             state = .navigating
+            // EXPERIMENTAL (ver ESTADO_DO_PROJETO.md 7.9 e comentário em ECPNavigation.buildGuideFrame):
+            // tentativa de "abrir" a tela de guia no painel antes de mandar o feed de cmd 20 —
+            // no teste de 2026-09-09 o cmd 20 sozinho não tirou o painel da tela de QR.
+            if let guideFrame = try? ECPNavigation.buildGuideFrame(active: true) {
+                bleManager?.send(guideFrame)
+            }
             beginTracking()
             sendCurrentNavInfo(distanceRemaining: firstRoute.distance,
                                 timeRemaining: firstRoute.expectedTravelTime,
@@ -136,6 +142,9 @@ public final class NavigationManager: NSObject, ObservableObject {
         locationManager.stopUpdatingLocation()
         if let frame = try? ECPNavigation.buildEndNavigationFrame() {
             bleManager?.send(frame)
+        }
+        if let guideFrame = try? ECPNavigation.buildGuideFrame(active: false) {
+            bleManager?.send(guideFrame)
         }
         route = nil
         steps = []
@@ -205,6 +214,9 @@ public final class NavigationManager: NSObject, ObservableObject {
         locationManager.stopUpdatingLocation()
         if let frame = try? ECPNavigation.buildEndNavigationFrame() {
             bleManager?.send(frame)
+        }
+        if let guideFrame = try? ECPNavigation.buildGuideFrame(active: false) {
+            bleManager?.send(guideFrame)
         }
     }
 
