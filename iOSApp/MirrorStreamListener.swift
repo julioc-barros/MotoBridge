@@ -279,6 +279,7 @@ public final class MirrorStreamListener {
                     FrameLogger.shared.logEvent("MirrorStream[\(channel.label):\(channel.port)]: conexão falhou — \(error.localizedDescription)")
                     self?.connections.removeValue(forKey: id)
                     self?.recvBuffers.removeValue(forKey: id)
+                    self?.handleConnectionLost(channel: channel)
                 case .cancelled:
                     FrameLogger.shared.logEvent("MirrorStream[\(channel.label):\(channel.port)]: conexão encerrada")
                     self?.connections.removeValue(forKey: id)
@@ -290,6 +291,22 @@ public final class MirrorStreamListener {
         }
         connection.start(queue: Self.networkQueue)
         receive(on: connection, channel: channel)
+    }
+
+    /// Chamado quando o keepalive TCP (ver comentário em `startListener`) detecta que uma
+    /// conexão de mirror morreu (`.failed`). Antes disso o app só LOGAVA a queda e ficava
+    /// esperando o painel reconectar sozinho — na prática ele nunca reconectava sem um novo
+    /// "convite" (cmd 82→83 + identity check na 10930), então o vídeo ficava congelado até o
+    /// usuário desconectar/reconectar o BLE manualmente (teste #16: 59.8s parado no ciclo 2).
+    /// Só dispara a recuperação se `MirrorVideoPipeline` ainda estava capturando — se o
+    /// pipeline já tinha sido parado por outro motivo (ex.: usuário desconectou o BLE, que
+    /// já chama `stop()` aqui), a queda de conexão é esperada e não deve gerar reconexão.
+    /// `BLEManager.reconnectMirrorBridge()` já tem seu próprio debounce — como as 3 portas
+    /// costumam cair quase juntas (mesma causa raiz), só a primeira chamada dispara de fato.
+    private func handleConnectionLost(channel: Channel) {
+        guard started, MirrorVideoPipeline.shared.isCapturing else { return }
+        FrameLogger.shared.logEvent("MirrorStream[\(channel.label):\(channel.port)]: pipeline de vídeo ainda ativo — pedindo recuperação da ponte mirror ao BLEManager")
+        BLEManager.shared?.reconnectMirrorBridge()
     }
 
     // MARK: - Leitura com buffer (framing por mensagem, não por chunk de TCP)

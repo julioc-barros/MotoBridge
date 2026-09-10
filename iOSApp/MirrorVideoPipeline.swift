@@ -62,6 +62,32 @@ final class MirrorVideoPipeline {
     private static let maxBitRateCap: Int = 1_500_000
 
     private var isRunning = false
+    /// Acesso público read-only de `isRunning` — usado por `MirrorStreamListener` pra
+    /// decidir se vale a pena disparar `BLEManager.reconnectMirrorBridge()` quando uma
+    /// conexão de mirror cai (só faz sentido recuperar se a captura ainda estava ativa;
+    /// se o pipeline já tinha parado por outro motivo, uma queda de conexão é esperada,
+    /// não um caso de recuperação).
+    var isCapturing: Bool { isRunning }
+    /// Mais preciso que `isCapturing` pra saber se o painel JÁ recebeu conteúdo de vídeo
+    /// de verdade nesta sessão — `isRunning`/`isCapturing` viram `true` SINCRONAMENTE no
+    /// início de `start()`, antes de qualquer frame real ter sido codificado/entregue
+    /// (ver `hasDeliverableKeyframe`, que só vira `true` quando `enqueue()` recebe o
+    /// primeiro keyframe de verdade). Usado pelo gate do fallback de mapa sintético
+    /// (`NavigationManager.handleDidEnterBackground()`) pra garantir que só ativamos o
+    /// fallback se o painel já tinha saído da tela de QR de verdade, não só que a captura
+    /// tinha sido pedida.
+    var hasDeliveredVideo: Bool { hasDeliverableKeyframe }
+
+    /// Liga quando `feedSyntheticFrame` deve alimentar o encoder em vez do handler do
+    /// ReplayKit — ver `enterSyntheticMode()`/`MapFrameSource.swift`. Não desliga a
+    /// captura ReplayKit de verdade (ela já para de entregar frames sozinha em
+    /// background); só serve pra `encode(pixelBuffer:...)` ignorar o que (raramente)
+    /// ainda chegar dela e pra `feedSyntheticFrame` saber que tem permissão de codificar.
+    private var usingSyntheticSource = false
+    /// Dimensões negociadas, expostas read-only pra `MapFrameSource` gerar snapshots do
+    /// tamanho certo sem duplicar esse estado.
+    var currentTargetWidth: Int { targetWidth }
+    var currentTargetHeight: Int { targetHeight }
 
     /// SPS+PPS em Annex-B, cacheados assim que o VideoToolbox informa o
     /// `CMFormatDescription` pela primeira vez (equivalente ao `INFO_OUTPUT_FORMAT_CHANGED`
@@ -276,6 +302,89 @@ final class MirrorVideoPipeline {
         forceKeyframeOnNextEncode = false
         lastAcceptedPresentationTime = nil
         frameCounter = 0
+        usingSyntheticSource = false
+    }
+
+    // MARK: - Fallback de mapa sintético (celular bloqueado) — ver MapFrameSource.swift e
+    // NavigationManager.handleDidEnterBackground()/handleWillEnterForeground().
+
+    /// Chamado quando o app vai pra background com navegação ativa e o mirror já estava
+    /// capturando de verdade (ver `NavigationManager.handleDidEnterBackground()`). Não
+    /// reinicia nem para nada aqui — só sinaliza que `feedSyntheticFrame` pode codificar.
+    /// Idempotente.
+    func enterSyntheticMode() {
+        guard isRunning, !usingSyntheticSource else { return }
+        usingSyntheticSource = true
+        FrameLogger.shared.logEvent("MirrorVideoPipeline: entrando em modo sintético (mapa) — app em background com navegação ativa")
+    }
+
+    /// Idempotente — seguro chamar mesmo se nunca tiver entrado em modo sintético.
+    func exitSyntheticMode() {
+        guard usingSyntheticSource else { return }
+        usingSyntheticSource = false
+        FrameLogger.shared.logEvent("MirrorVideoPipeline: saindo do modo sintético (mapa)")
+    }
+
+    /// Alimenta um frame sintético (snapshot de `MKMapSnapshotter` + overlay de texto já
+    /// composto, ver `MapFrameSource.composeFrame`) no MESMO `VTCompressionSession` que o
+    /// ReplayKit usa — o resultado passa pelo mesmo callback/`enqueue()`/`pendingFrames`
+    /// de sempre, então a porta 10920 não precisa saber a origem do frame. Só aceita
+    /// quando `usingSyntheticSource` está ligado (`enterSyntheticMode()`); chamadas fora
+    /// disso são ignoradas.
+    ///
+    /// Cadência esperada bem mais lenta que o ReplayKit (~1fps, ver
+    /// `MapFrameSource.snapshotInterval` — snapshots de mapa não são baratos e não
+    /// precisam ser, já que o conteúdo muda devagar). Cada chamada força um keyframe: mais
+    /// simples e robusto do que tentar codificar inter-frames entre dois snapshots de mapa
+    /// (que mudam bem mais entre si — câmera se moveu, texto mudou — do que dois frames
+    /// consecutivos de vídeo real a 20fps).
+    func feedSyntheticFrame(_ image: UIImage) {
+        guard isRunning, usingSyntheticSource, let session = compressionSession,
+              let pool = pixelBufferPool else { return }
+        guard let ciImage = CIImage(image: image) else {
+            FrameLogger.shared.logEvent("MirrorVideoPipeline: feedSyntheticFrame — falha ao converter UIImage em CIImage, frame descartado")
+            return
+        }
+
+        var outputBuffer: CVPixelBuffer?
+        _ = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &outputBuffer)
+        guard let bufferToEncode = outputBuffer else { return }
+
+        var renderImage = ciImage
+        let sourceWidth = ciImage.extent.width
+        let sourceHeight = ciImage.extent.height
+        if sourceWidth > 0, sourceHeight > 0,
+           Int(sourceWidth) != targetWidth || Int(sourceHeight) != targetHeight {
+            let scaleX = CGFloat(targetWidth) / sourceWidth
+            let scaleY = CGFloat(targetHeight) / sourceHeight
+            renderImage = ciImage.transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY))
+        }
+        ciContext.render(renderImage, to: bufferToEncode)
+
+        // Timestamps sintéticos: continua a linha do tempo de onde `lastAcceptedPresentationTime`
+        // parou, avançando 1s "virtual" por frame sintético — não precisa bater com o relógio
+        // real, só precisa ser monotonicamente crescente pro VTCompressionSession (reordering já
+        // está desligado, `kVTCompressionPropertyKey_AllowFrameReordering=false`).
+        let presentationTime: CMTime
+        if let last = lastAcceptedPresentationTime {
+            presentationTime = CMTimeAdd(last, CMTime(value: 1, timescale: 1))
+        } else {
+            presentationTime = CMTime(value: 0, timescale: 1)
+        }
+        lastAcceptedPresentationTime = presentationTime
+
+        frameCounter += 1
+        var flags = VTEncodeInfoFlags()
+        let frameProperties = [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary
+        _ = VTCompressionSessionEncodeFrame(
+            session,
+            imageBuffer: bufferToEncode,
+            presentationTimeStamp: presentationTime,
+            duration: CMTime(value: 1, timescale: 1),
+            frameProperties: frameProperties,
+            sourceFrameRefcon: nil,
+            infoFlagsOut: &flags
+        )
     }
 
     /// Chamado pelo handler de `REQ_RV_DATA_NEXT` (cmdType=114, porta 10920) — devolve e
@@ -354,7 +463,12 @@ final class MirrorVideoPipeline {
     /// precisa desenhar em cima de ALGUM buffer, e não dá pra escrever de volta no buffer
     /// original da ReplayKit (ela pode reusar/ter referência interna a ele).
     private func encode(pixelBuffer: CVPixelBuffer, presentationTime: CMTime) {
-        guard isRunning, let session = compressionSession else { return }
+        // Em modo sintético (celular bloqueado, ver `enterSyntheticMode()`), ignora
+        // qualquer frame que ainda chegue do handler do ReplayKit — a fonte de verdade
+        // agora é `feedSyntheticFrame`. Na prática o SO já deve ter parado de invocar o
+        // handler do ReplayKit em background, mas essa guarda evita misturar as duas
+        // fontes no raro caso de uma race na transição foreground/background.
+        guard isRunning, !usingSyntheticSource, let session = compressionSession else { return }
 
         // ACHADO no log do teste de campo 2026-09-10: a ReplayKit chama esse handler no
         // ritmo NATIVO de captura da tela (bem mais rápido que os ~20fps negociados) — o

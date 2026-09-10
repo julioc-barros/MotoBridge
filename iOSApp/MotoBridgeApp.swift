@@ -15,10 +15,14 @@ struct MotoBridgeApp: App {
         let bleManager = BLEManager(phoneID: phoneID)
         let hotspot = HotspotConfig()
         bleManager.hotspotConfig = hotspot
+        let navManager = NavigationManager(bleManager: bleManager)
         _ble = StateObject(wrappedValue: bleManager)
-        _navigation = StateObject(wrappedValue: NavigationManager(bleManager: bleManager))
+        _navigation = StateObject(wrappedValue: navManager)
         _telemetry = StateObject(wrappedValue: TelemetryStore(bleManager: bleManager))
         _hotspotConfig = StateObject(wrappedValue: hotspot)
+        // Injeta o NavigationManager no fallback de mapa sintético (celular bloqueado) —
+        // ver MapFrameSource.swift. Precisa da instância já criada acima.
+        MapFrameSource.shared.configure(navigation: navManager)
     }
 
     var body: some Scene {

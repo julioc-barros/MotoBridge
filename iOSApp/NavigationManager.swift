@@ -2,6 +2,7 @@ import Foundation
 import MapKit
 import CoreLocation
 import Combine
+import UIKit
 import MotoBridgeProtocol
 
 /// Gera navegação turn-by-turn a partir do MapKit e manda pro painel via COMMAND_NAVIGATE (20).
@@ -44,6 +45,20 @@ public final class NavigationManager: NSObject, ObservableObject {
     @Published public private(set) var destinationName: String?
     @Published public private(set) var lastSentInfo: ECPNavigation.NaviInfo?
 
+    /// Coordenada atual (via `lastLocation`) — exposta publicamente pra `MapFrameSource`
+    /// centralizar os snapshots de `MKMapSnapshotter` sem precisar de uma cópia própria
+    /// do `CLLocationManager` (que já teria que reautorizar/reconfigurar tudo de novo).
+    /// Ver ESTADO_DO_PROJETO.md changelog "(15)".
+    public var currentCoordinate: CLLocationCoordinate2D? { lastLocation?.coordinate }
+    /// `course` do `CLLocation` (graus, 0=norte) — `-1` quando o SO não tem certeza
+    /// suficiente do rumo, daí o `nil`. Usado só pra orientar a câmera do snapshot de
+    /// mapa "de cabeça pra cima"; sem isso o snapshot usa norte fixo, o que ainda
+    /// funciona, só menos parecido com um app de navegação de verdade.
+    public var currentHeading: CLLocationDirection? {
+        guard let course = lastLocation?.course, course >= 0 else { return nil }
+        return course
+    }
+
     private let locationManager = CLLocationManager()
     private weak var bleManager: BLEManager?
     private var steps: [MKRoute.Step] = []
@@ -59,6 +74,58 @@ public final class NavigationManager: NSObject, ObservableObject {
         locationManager.delegate = self
         locationManager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
         locationManager.activityType = .automotiveNavigation
+        observeAppLifecycle()
+    }
+
+    // MARK: - Fallback de mapa sintético (celular bloqueado) — ver MapFrameSource.swift
+    //
+    // IMPORTANTE — leia o comentário no topo de `MapFrameSource.swift` antes de assumir
+    // que isso "resolve" navegação com celular bloqueado por completo: só funciona se o
+    // mirror WiFi JÁ estava ativo (painel já fora da tela de QR, recebendo vídeo real do
+    // ReplayKit) ANTES do celular ser bloqueado. `RPScreenRecorder` (sem Broadcast Upload
+    // Extension) só captura em foreground — ver `MirrorVideoPipeline.swift` — então isso
+    // não ajuda a tirar o painel da tela de QR do zero com o celular já bloqueado.
+
+    /// Ver `BLEManager.observeAppLifecycle()` (mesmo padrão). Aqui a preocupação não é
+    /// manter o BLE vivo, é trocar a fonte de vídeo do mirror pra snapshots de mapa
+    /// enquanto o app estiver em background E uma navegação estiver ativa E o mirror já
+    /// estava ligado — ver `handleDidEnterBackground()`.
+    private func observeAppLifecycle() {
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.handleDidEnterBackground()
+            }
+        }
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.handleWillEnterForeground()
+            }
+        }
+    }
+
+    /// Só ativa o fallback se: (a) há navegação ativa (`state == .navigating`) e (b) o
+    /// mirror já estava capturando de verdade (`MirrorVideoPipeline.shared.isCapturing`)
+    /// — condição (b) é o que garante que o painel já saiu da tela de QR antes de
+    /// tentarmos trocar a fonte de frames; sem isso ligado, não há nada de útil a fazer
+    /// aqui (ver ressalva no topo desta seção).
+    private func handleDidEnterBackground() {
+        guard state == .navigating, MirrorVideoPipeline.shared.hasDeliveredVideo else { return }
+        FrameLogger.shared.logEvent("NavigationManager: app foi pra background com navegação ativa e mirror já ligado — ativando fallback de mapa sintético (MapFrameSource)")
+        MirrorVideoPipeline.shared.enterSyntheticMode()
+        MapFrameSource.shared.start()
+    }
+
+    /// `MapFrameSource.stop()`/`MirrorVideoPipeline.exitSyntheticMode()` são idempotentes
+    /// — seguro chamar sempre, mesmo se o fallback nunca tiver sido ativado nesta sessão.
+    /// `MirrorVideoPipeline.handleForeground()` (observador próprio, `didBecomeActive`)
+    /// cuida de reiniciar a captura ReplayKit de verdade separadamente.
+    private func handleWillEnterForeground() {
+        MapFrameSource.shared.stop()
+        MirrorVideoPipeline.shared.exitSyntheticMode()
     }
 
     /// Antes só pedia `.whenInUse` — suficiente pra rota/UI em primeiro plano, mas insuficiente

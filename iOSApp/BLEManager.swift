@@ -139,12 +139,36 @@ public final class BLEManager: NSObject, ObservableObject {
     /// bateu com os "connection has timed out unexpectedly" vistos nos logs anteriores.
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
 
+    /// Referência global fraca pra essa (única) instância do BLEManager — setada no fim
+    /// de `init`. Diferente de `FrameLogger.shared`/`MirrorStreamListener.shared`/etc.
+    /// (singletons "de verdade", com `init()` sem parâmetros), `BLEManager` precisa do
+    /// `phoneID` no init e é dono de estado que só faz sentido existir uma vez (é criado
+    /// como `@StateObject` em `MotoBridgeApp.init()`). Esse `shared` é só um ponto de
+    /// acesso pra essa mesma instância única, pra permitir que camadas sem referência
+    /// direta a ela (ex.: `MirrorStreamListener`, que detecta quedas de conexão do mirror
+    /// via keepalive mas não tem — e não deveria precisar ter — uma referência ao
+    /// `BLEManager` injetada) consigam disparar `reconnectMirrorBridge()` quando
+    /// necessário. Ver ESTADO_DO_PROJETO.md, changelog "(15)".
+    public private(set) static weak var shared: BLEManager?
+
+    /// Último IP do painel reportado pelo cmd 83 (`networkInterfaceReport`) nesta sessão
+    /// de conexão BLE — antes só existia como `let ip` local dentro do callback que trata
+    /// esse frame; persistir aqui é o que permite `reconnectMirrorBridge()` reconectar o
+    /// mirror bridge sem precisar esperar um novo cmd 83 do painel.
+    private var lastKnownPanelIP: String?
+    /// Timestamp da última tentativa de recuperação do mirror bridge — ver
+    /// `reconnectMirrorBridge()`. Evita disparar reconexões em rajada quando as 3 portas
+    /// de mirror (10920/10921/10922) falham quase juntas (mesma causa raiz).
+    private var lastMirrorReconnectAttempt: Date?
+    private static let mirrorReconnectMinInterval: TimeInterval = 5.0
+
     public init(phoneID: String) {
         self.phoneID = phoneID
         super.init()
         centralManager = CBCentralManager(delegate: self, queue: bleQueue)
         observeAppLifecycle()
         NetworkDiagnostics.shared.start()
+        Self.shared = self
     }
 
     /// Loga toda transição de foreground/background e pede tempo extra de execução ao
@@ -212,6 +236,11 @@ public final class BLEManager: NSObject, ObservableObject {
         fallbackScanTimer = Timer.scheduledTimer(withTimeInterval: 6.0, repeats: false) { [weak self] _ in
             Task { @MainActor in
                 guard let self, !self.didFindPeripheral else { return }
+                // Mesma defesa do `didDiscover` (ver comentário lá, achado no 16º teste) —
+                // se `disconnect()` invalidou esse timer bem no instante em que ele ia
+                // disparar, essa checagem evita reabrir um scan sem filtro depois que o
+                // usuário já pediu pra desconectar.
+                guard !self.userInitiatedDisconnect else { return }
                 self.isUUIDFilteredScan = false
                 self.centralManager.stopScan()
                 self.centralManager.scanForPeripherals(withServices: nil, options: nil)
@@ -223,6 +252,15 @@ public final class BLEManager: NSObject, ObservableObject {
         FrameLogger.shared.logEvent("BLEManager.disconnect() chamado — call stack: "
             + Thread.callStackSymbols.prefix(6).joined(separator: " | "))
         userInitiatedDisconnect = true
+        // 2026-09-10, análise do 16º teste de campo: achado um bug real — se um scan já
+        // estivesse rodando (ex.: auto-reconnect disparado por uma queda espontânea de BLE
+        // logo antes do usuário tocar "Desconectar"), esse método nunca dava `stopScan()`.
+        // `didDiscover` continuava disparando, achava o painel de novo e reconectava — o app
+        // ignorava a intenção explícita do usuário de desconectar (log do 16º teste:
+        // 17:12:02.623 usuário tocou Desconectar, mas o app reconectou sozinho em 17:12:09.866
+        // e voltou a espelhar vídeo). `stopScan()` é idempotente/seguro mesmo se não tiver
+        // scan rolando.
+        centralManager.stopScan()
         reconnectTimer?.invalidate()
         reconnectTimer = nil
         fallbackScanTimer?.invalidate()
@@ -231,11 +269,45 @@ public final class BLEManager: NSObject, ObservableObject {
         handshakeTimerSource = nil
         didOfferWifiBridge = false
         didAttemptPanelWifiJoin = false
+        lastKnownPanelIP = nil
+        lastMirrorReconnectAttempt = nil
         mirrorBridge.disconnect()
         MirrorStreamListener.shared.stop()
         if let peripheral = panelPeripheral {
             centralManager.cancelPeripheralConnection(peripheral)
         }
+    }
+
+    /// Reexecuta o mesmo "convite" que originalmente tirou o painel da tela de QR (abrir
+    /// os listeners de mirror + reconectar o identity-check na porta 10930) — chamado por
+    /// `MirrorStreamListener` quando o keepalive detecta que uma conexão de mirror morreu
+    /// enquanto o `MirrorVideoPipeline` ainda está rodando (ver ESTADO_DO_PROJETO.md,
+    /// changelog "(15)"). Antes disso, o app só DETECTAVA a queda (fix do keepalive,
+    /// "(13)"/"(14)") mas nunca tentava se recuperar — o vídeo ficava congelado até o
+    /// usuário desconectar/reconectar o BLE manualmente (caso real: teste #16, 59.8s
+    /// parado no ciclo 2).
+    ///
+    /// Debounced (`mirrorReconnectMinInterval`): se as 3 portas de mirror caírem quase
+    /// juntas (mesma causa raiz — ex. app foi suspenso, WiFi caiu), só a primeira chamada
+    /// dispara de fato uma tentativa; as demais dentro da janela de debounce são
+    /// ignoradas, pra não martelar o painel com handshakes de identity-check repetidos.
+    public func reconnectMirrorBridge() {
+        guard state == .connected else {
+            FrameLogger.shared.logEvent("reconnectMirrorBridge: ignorado — BLE não está conectado (estado atual: \(state))")
+            return
+        }
+        guard let ip = lastKnownPanelIP else {
+            FrameLogger.shared.logEvent("reconnectMirrorBridge: ignorado — ainda não temos o IP do painel nesta sessão")
+            return
+        }
+        if let last = lastMirrorReconnectAttempt, Date().timeIntervalSince(last) < Self.mirrorReconnectMinInterval {
+            FrameLogger.shared.logEvent("reconnectMirrorBridge: ignorado — última tentativa há menos de \(Self.mirrorReconnectMinInterval)s (debounce)")
+            return
+        }
+        lastMirrorReconnectAttempt = Date()
+        FrameLogger.shared.logEvent("reconnectMirrorBridge: mirror caiu com BLE ainda conectado — reabrindo listeners e reconectando identity-check em \(ip)")
+        MirrorStreamListener.shared.start()
+        mirrorBridge.connect(toPanelIP: ip)
     }
 
     /// Manda cmd 82 (`ECPWifiBridge.buildAPInfo`) com as credenciais do Hotspot Pessoal
@@ -355,6 +427,11 @@ extension BLEManager: CBCentralManagerDelegate {
         let matchedByName = name?.hasPrefix(Self.expectedNamePrefix) ?? false
         Task { @MainActor in
             guard !didFindPeripheral else { return }
+            // Defesa extra além do `stopScan()` em `disconnect()` (ver comentário lá) — um
+            // `didDiscover` já pode estar em voo (na queue do CoreBluetooth) no instante exato
+            // em que `disconnect()` roda, então checar a flag aqui de novo garante que nenhuma
+            // reconexão comece depois que o usuário pediu pra desconectar.
+            guard !userInitiatedDisconnect else { return }
             let accepted = isUUIDFilteredScan || matchedByName
             FrameLogger.shared.logDiscovery(name: name, rssi: RSSI.intValue, matchedFilter: accepted)
             guard accepted else { return }
@@ -484,6 +561,10 @@ extension BLEManager: CBPeripheralDelegate {
                 if frame.command == ECPCommand.networkInterfaceReport,
                    let ifaces = ECPWifiBridge.parseNetworkInterfaceReport(frame.payload),
                    let ip = ifaces.first(where: { !$0.ip.isEmpty && $0.ip != "0.0.0.0" })?.ip {
+                    // Persiste o IP — ver comentário de `lastKnownPanelIP` — pra permitir
+                    // `reconnectMirrorBridge()` recuperar uma queda de mirror sem esperar
+                    // um novo cmd 83 do painel.
+                    lastKnownPanelIP = ip
                     // Abre 10920/10921/10922 ANTES do identity check terminar — ver
                     // MirrorStreamListener.swift e ESTADO_DO_PROJETO.md seção 7.2.
                     MirrorStreamListener.shared.start()
