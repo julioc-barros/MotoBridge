@@ -10,18 +10,22 @@ import UIKit
 /// `ImageReader`) na 10921, canal de dados (`MediaCodec`, vídeo H264 de verdade) na 10920,
 /// e um canal de controle/gate ("PxcService") na 10922.
 ///
-/// **Estado atual (2026-09-10, seção 7.4):** implementa de verdade o handshake de
+/// **Estado atual (2026-09-10, seções 7.5/7.6):** implementa de verdade o handshake de
 /// controle da 10922 (dois tipos de conexão — "hello" 65536 e 131072 — e a troca
-/// `ECP_C2P_CLIENT_INFO`, tipo 65552→65553, com um JSON de identidade do telefone) e o
-/// início do protocolo da 10921 (`ReqConfigCapture` 16→17, `GetVersion` 48→49,
-/// heartbeat 64→65). **Ainda NÃO implementa vídeo H264 de verdade na 10920** — faltaria
-/// capturar/codificar a tela do iPhone (ReplayKit + VideoToolbox) e o protocolo de
-/// pull-de-frame (`REQ_RV_DATA_NEXT`=114), que é o próximo passo se este round não for
-/// suficiente pra tirar o painel da tela de QR. Qualquer comando que ainda não
-/// implementamos recebe a mesma resposta "não suportado" que o app oficial manda
-/// (mantendo a conexão viva), replicando `b1.java`/`om.m0`/`RLY_UN_SUPPORT` do decompilado
-/// — isso evita que o painel apenas desista e reconecte do zero a cada ~9s como
-/// acontecia antes.
+/// `ECP_C2P_CLIENT_INFO`, tipo 65552→65553, com um JSON de identidade do telefone), o
+/// protocolo da 10921 (`ReqConfigCapture` 16→17, `GetVersion` 48→49, heartbeat 64→65, e
+/// `REQ_RV_DATA_START` 112→113 — achado do teste de campo de 2026-09-10: sem essa
+/// resposta o painel ficava preso num loop de reconectar/tentar de novo a cada ~650ms) e
+/// um handler dedicado da 10920 (`REQ_RV_DATA_NEXT`=114, framing RAW diferente do
+/// `ReqBase`). **Agora liga vídeo H264 de verdade** (seção 7.6): `cmdType=112` dispara
+/// `MirrorVideoPipeline` (ReplayKit captura a UI do app + VideoToolbox codifica H264
+/// Annex-B), e `cmdType=114` serve os frames reais da fila quando disponíveis, caindo pra
+/// "sem frame pronto" só enquanto o encoder ainda não produziu nada. Ainda não validado em
+/// teste de campo — ver seção 7.6 pro status e as lacunas conhecidas (sem negociação de
+/// timestamp/cmdType 96, resize por stretch simples sem aspect ratio). Qualquer comando
+/// que ainda não implementamos recebe a mesma resposta "não suportado" que o app oficial
+/// manda (mantendo a conexão viva quando aplicável), replicando `b1.java`/`om.m0`/
+/// `RLY_UN_SUPPORT` do decompilado.
 @MainActor
 public final class MirrorStreamListener {
     public static let shared = MirrorStreamListener()
@@ -141,6 +145,11 @@ public final class MirrorStreamListener {
     /// viva (diferente do "tipo ímpar" da 10922).
     private static let reqBaseUnsupportedReply = ReqBase.build(cmdType: 32514, body: Data())
 
+    /// Resposta da porta 10920 (`REQ_RV_DATA_NEXT`=114) quando não há frame de vídeo
+    /// pronto pra mandar — 4 bytes zero, framing RAW (sem header `ReqBase`), replica
+    /// `Protocol.INT_ZERO` escrito por `q0.java` no decompilado (ver seção 7.5).
+    private static let dataChannelNoFrameReply = Data([0x00, 0x00, 0x00, 0x00])
+
     /// UUID estável por instalação — usado no campo `phoneUUID` do JSON de resposta ao
     /// `ECP_C2P_CLIENT_INFO`. Cosmético: a seção 7.4 confirma que o app oficial também só
     /// usa um `UUID.randomUUID()` persistido localmente aqui, sem validação criptográfica
@@ -166,6 +175,14 @@ public final class MirrorStreamListener {
     private var recvBuffers: [ObjectIdentifier: Data] = [:]
     private var started = false
 
+    /// Parâmetros negociados no `ReqConfigCapture` (cmdType=16, 10921) — usados pra ligar o
+    /// `MirrorVideoPipeline` quando `cmdType=112` chega. Defaults são um chute seguro caso
+    /// por algum motivo a 112 chegue antes da 16 (não deveria, mas não custa proteger).
+    private var negotiatedWidth: Int = 1024
+    private var negotiatedHeight: Int = 480
+    private var negotiatedFPS: Int = 20
+    private var negotiatedBitRate: Int = 2_000_000
+
     private init() {}
 
     /// Abre as três portas. Idempotente — chamar de novo sem `stop()` antes não faz nada.
@@ -185,6 +202,7 @@ public final class MirrorStreamListener {
     public func stop() {
         guard started else { return }
         started = false
+        MirrorVideoPipeline.shared.stop()
         for listener in listeners { listener.cancel() }
         listeners.removeAll()
         for (_, conn) in connections { conn.cancel() }
@@ -405,12 +423,15 @@ public final class MirrorStreamListener {
         handleReqBase(header, body: body, on: connection, channel: channel)
     }
 
-    /// Ver ESTADO_DO_PROJETO.md seção 7.4 pro detalhamento (`Protocol.java`/`l0.java` no
-    /// decompilado) — `ReqConfigCapture` (16→17), `GetVersion` (48→49), heartbeat
-    /// (64→65). Qualquer outro `cmdType` recebe `RLY_UN_SUPPORT` (32514) e a conexão
-    /// continua aberta — real na 10920 ainda não implementado (precisa de H264 de
-    /// verdade), então comandos de vídeo (ex. `REQ_RV_DATA_NEXT`=114) caem nesse fallback.
+    /// Ver ESTADO_DO_PROJETO.md seção 7.4/7.5 pro detalhamento (`Protocol.java`/`l0.java`/
+    /// `q0.java` no decompilado). A porta 10920 usa um protocolo bem diferente da 10921
+    /// (só aceita `cmdType=114` e responde em framing RAW, sem `ReqBase`) — tratada à
+    /// parte em `handleDataChannelReqBase`.
     private func handleReqBase(_ header: ReqBase, body: Data, on connection: NWConnection, channel: Channel) {
+        if channel.port == 10920 {
+            handleDataChannelReqBase(header, body: body, on: connection, channel: channel)
+            return
+        }
         switch header.cmdType {
         case 16: // REQ_RV_CONFIG_CAPTURE
             guard body.count >= 8 else {
@@ -426,6 +447,16 @@ public final class MirrorStreamListener {
             let height = u16(2)
             let wantEncoder = body.count >= 12 ? u32(8) : 0
             let encoder: UInt32 = wantEncoder == 0 ? 1 : wantEncoder
+
+            // Guardamos pra usar quando `cmdType=112` ligar o MirrorVideoPipeline (seção
+            // 7.6) — `wantFps` no offset 4 (u32) e `bitRate` no offset 20 (u32), layout
+            // observado no log de campo de 2026-09-10 (1024x480, bitRate≈4.194.304).
+            let wantFps = body.count >= 8 ? u32(4) : 0
+            let bitRate = body.count >= 24 ? u32(20) : 0
+            if width > 0 { negotiatedWidth = Int(width) }
+            if height > 0 { negotiatedHeight = Int(height) }
+            negotiatedFPS = wantFps > 0 ? Int(wantFps) : 20
+            negotiatedBitRate = bitRate > 0 ? Int(bitRate) : 2_000_000
 
             var replyBytes = [UInt8]()
             func appendU32(_ v: UInt32) {
@@ -461,8 +492,47 @@ public final class MirrorStreamListener {
         case 64: // heartbeat
             send(ReqBase.build(cmdType: 65, body: Data()), on: connection, channel: channel, note: "heartbeat ack")
 
+        case 112: // REQ_RV_DATA_START (Protocol.java:52) — achado do teste de campo de
+            // 2026-09-10: respondíamos RLY_UN_SUPPORT aqui e o painel entrava num loop de
+            // fechar/reconectar a cada ~650ms sem nunca tentar a 10920. No app oficial
+            // (l0.java:454-518) esse comando só dispara RLY_RV_DATA_START(113) depois de
+            // ligar codificador H264 + VirtualDisplay de verdade; replicamos isso ligando o
+            // MirrorVideoPipeline (ReplayKit+VideoToolbox, seção 7.6) ANTES do ack.
+            MirrorVideoPipeline.shared.start(width: negotiatedWidth, height: negotiatedHeight, bitRate: negotiatedBitRate, fps: negotiatedFPS)
+            send(ReqBase.build(cmdType: 113, body: Data()), on: connection, channel: channel, note: "RLY_RV_DATA_START (ack + pipeline de vídeo real iniciado)")
+
         default:
             send(Self.reqBaseUnsupportedReply, on: connection, channel: channel, note: "cmdType \(header.cmdType) não implementado — RLY_UN_SUPPORT")
         }
+    }
+
+    /// Porta 10920 (`data`/MediaCodec) — protocolo separado do resto (`q0.java` no
+    /// decompilado, seção 7.5): o único `cmdType` válido é 114 (`REQ_RV_DATA_NEXT`,
+    /// pedido de próximo frame, com corpo opcional `displayId`/`ackFrames`); a resposta
+    /// NÃO usa o header `ReqBase` — é RAW: `int32` little-endian com o tamanho do frame
+    /// que segue (ou 0 se não tiver frame pronto), seguido dos bytes do H264 (e,
+    /// opcionalmente, 8 bytes de timestamp no fim, que não mandamos — ver seção 7.6, a
+    /// negociação de timestamp via cmdType=96 não está implementada). Qualquer outro
+    /// `cmdType` aqui é erro no protocolo real e a conexão é encerrada (`q0.java:238-247`).
+    private func handleDataChannelReqBase(_ header: ReqBase, body: Data, on connection: NWConnection, channel: Channel) {
+        guard header.cmdType == 114 else {
+            send(Self.reqBaseUnsupportedReply, on: connection, channel: channel, note: "cmdType \(header.cmdType) inesperado na 10920 (só 114/REQ_RV_DATA_NEXT é válido aqui) — RLY_UN_SUPPORT, encerrando conexão")
+            connection.cancel()
+            return
+        }
+        // Vídeo H264 real (seção 7.6, MirrorVideoPipeline): se já tiver um frame codificado
+        // na fila, manda ele; senão cai no fallback de sempre ("sem frame pronto").
+        if let frame = MirrorVideoPipeline.shared.nextFrame() {
+            let size = UInt32(frame.data.count)
+            var sizeBytes = [UInt8]()
+            sizeBytes.append(UInt8(size & 0xFF))
+            sizeBytes.append(UInt8((size >> 8) & 0xFF))
+            sizeBytes.append(UInt8((size >> 16) & 0xFF))
+            sizeBytes.append(UInt8((size >> 24) & 0xFF))
+            let message = Data(sizeBytes) + frame.data
+            send(message, on: connection, channel: channel, note: "REQ_RV_DATA_NEXT — frame real \(frame.data.count)B (keyframe=\(frame.isKeyframe))")
+            return
+        }
+        send(Self.dataChannelNoFrameReply, on: connection, channel: channel, note: "REQ_RV_DATA_NEXT — sem frame disponível ainda")
     }
 }

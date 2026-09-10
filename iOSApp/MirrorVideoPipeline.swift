@@ -1,0 +1,337 @@
+import Foundation
+import ReplayKit
+import VideoToolbox
+import CoreMedia
+import CoreVideo
+import CoreImage
+
+/// Pipeline de captura+codificação de vídeo H264 REAL pra alimentar a porta 10920 (ver
+/// `MirrorStreamListener.swift` e `ESTADO_DO_PROJETO.md` seção 7.6). Usa ReplayKit em modo
+/// "captura in-app" (`RPScreenRecorder.startCapture`, SEM Broadcast Upload Extension — grava
+/// só a UI do nosso próprio app; evita target/entitlement extra e mantém compatível com o
+/// sideload por Apple ID grátis) + VideoToolbox (`VTCompressionSession`) pra codificar cada
+/// frame em H264. Formato de saída no fio (achado por engenharia reversa do decompilado,
+/// seção 7.6): Annex-B (start code `00 00 00 01`), SPS+PPS embutidos ANTES do keyframe na
+/// MESMA mensagem (sem comando dedicado de parâmetros de codec), sem timestamp (cmdType 96 de
+/// negociação de timestamp ainda não implementado — painel usa o default, que é sem
+/// timestamp).
+///
+/// Primeira versão pragmática: resize por stretch simples (sem correção de aspect ratio) via
+/// CoreImage/CVPixelBufferPool. Estado atual: gera vídeo H264 de verdade, mas ainda não foi
+/// validado em teste de campo (ver seção 7.6 — próximo teste decide se isso é suficiente pra
+/// tirar o painel da tela de QR).
+@MainActor
+final class MirrorVideoPipeline {
+    static let shared = MirrorVideoPipeline()
+
+    struct EncodedFrame {
+        let data: Data
+        let isKeyframe: Bool
+    }
+
+    private let recorder = RPScreenRecorder.shared()
+    private var compressionSession: VTCompressionSession?
+    private var pixelBufferPool: CVPixelBufferPool?
+    private let ciContext = CIContext()
+
+    private var targetWidth: Int = 1024
+    private var targetHeight: Int = 480
+    private var targetFPS: Int = 20
+    private var targetBitRate: Int = 2_000_000
+
+    private var isRunning = false
+
+    /// SPS+PPS em Annex-B, cacheados assim que o VideoToolbox informa o
+    /// `CMFormatDescription` pela primeira vez (equivalente ao `INFO_OUTPUT_FORMAT_CHANGED`
+    /// do `MediaCodec` no app oficial, ver seção 7.6) — reusado em todo keyframe seguinte
+    /// (caso o formato não mude, o que é o caso normal aqui).
+    private var cachedParameterSets: Data?
+
+    private static let maxQueuedFrames = 3
+    private var pendingFrames: [EncodedFrame] = []
+
+    private init() {}
+
+    // MARK: - Controle
+
+    /// Chamado pelo `MirrorStreamListener` quando o painel manda `cmdType=112`
+    /// (`REQ_RV_DATA_START`) — inicia captura+encode com os parâmetros negociados no
+    /// `ReqConfigCapture` (cmdType=16). Idempotente.
+    func start(width: Int, height: Int, bitRate: Int, fps: Int) {
+        guard !isRunning else { return }
+        targetWidth = width > 0 ? width : 1024
+        targetHeight = height > 0 ? height : 480
+        targetFPS = fps > 0 ? fps : 20
+        targetBitRate = bitRate > 0 ? bitRate : 2_000_000
+
+        guard recorder.isAvailable else {
+            FrameLogger.shared.logEvent("MirrorVideoPipeline: RPScreenRecorder indisponível neste dispositivo — vídeo real não vai rolar, painel continua só com \"sem frame\"")
+            return
+        }
+
+        setUpCompressionSession()
+        guard compressionSession != nil else { return }
+
+        cachedParameterSets = nil
+        pendingFrames.removeAll()
+        isRunning = true
+        recorder.isMicrophoneEnabled = false
+        recorder.isCameraEnabled = false
+
+        FrameLogger.shared.logEvent("MirrorVideoPipeline: iniciando captura ReplayKit (\(targetWidth)x\(targetHeight) @\(targetFPS)fps, bitRate=\(targetBitRate))")
+
+        recorder.startCapture(handler: { [weak self] sampleBuffer, bufferType, error in
+            guard bufferType == .video, error == nil else { return }
+            guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+            let presentationTime = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+            // ReplayKit chama esse handler numa queue interna própria (não MainActor).
+            // CVPixelBuffer/CMTime são valores CF-implicit-bridged, seguros de capturar e
+            // atravessar o salto de actor.
+            Task { @MainActor [weak self] in
+                self?.encode(pixelBuffer: pixelBuffer, presentationTime: presentationTime)
+            }
+        }, completionHandler: { [weak self] error in
+            Task { @MainActor in
+                if let error {
+                    FrameLogger.shared.logEvent("MirrorVideoPipeline: startCapture falhou — \(error.localizedDescription)")
+                    self?.isRunning = false
+                } else {
+                    FrameLogger.shared.logEvent("MirrorVideoPipeline: startCapture OK, capturando")
+                }
+            }
+        })
+    }
+
+    /// Chamado pelo `MirrorStreamListener.stop()`. Idempotente.
+    func stop() {
+        guard isRunning else { return }
+        isRunning = false
+        recorder.stopCapture { error in
+            Task { @MainActor in
+                if let error {
+                    FrameLogger.shared.logEvent("MirrorVideoPipeline: stopCapture erro — \(error.localizedDescription)")
+                } else {
+                    FrameLogger.shared.logEvent("MirrorVideoPipeline: captura parada")
+                }
+            }
+        }
+        if let session = compressionSession {
+            VTCompressionSessionInvalidate(session)
+        }
+        compressionSession = nil
+        pixelBufferPool = nil
+        pendingFrames.removeAll()
+        cachedParameterSets = nil
+    }
+
+    /// Chamado pelo handler de `REQ_RV_DATA_NEXT` (cmdType=114, porta 10920) — devolve e
+    /// remove o frame mais antigo da fila, se tiver algum pronto. `nil` = painel recebe a
+    /// resposta "sem frame" de sempre.
+    func nextFrame() -> EncodedFrame? {
+        guard !pendingFrames.isEmpty else { return nil }
+        return pendingFrames.removeFirst()
+    }
+
+    // MARK: - VTCompressionSession
+
+    private func setUpCompressionSession() {
+        if let session = compressionSession {
+            VTCompressionSessionInvalidate(session)
+            compressionSession = nil
+        }
+
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        var session: VTCompressionSession?
+        let status = VTCompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            width: Int32(targetWidth),
+            height: Int32(targetHeight),
+            codecType: kCMVideoCodecType_H264,
+            encoderSpecification: nil,
+            imageBufferAttributes: nil,
+            compressedDataAllocator: nil,
+            outputCallback: mirrorVideoCompressionOutputCallback,
+            refcon: refcon,
+            compressionSessionOut: &session
+        )
+        guard status == noErr, let compressionSession = session else {
+            FrameLogger.shared.logEvent("MirrorVideoPipeline: VTCompressionSessionCreate falhou (status=\(status))")
+            return
+        }
+
+        _ = VTSessionSetProperty(compressionSession, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        _ = VTSessionSetProperty(compressionSession, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Baseline_AutoLevel)
+        _ = VTSessionSetProperty(compressionSession, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        _ = VTSessionSetProperty(compressionSession, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: targetBitRate))
+        _ = VTSessionSetProperty(compressionSession, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: targetFPS))
+        _ = VTSessionSetProperty(compressionSession, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: targetFPS * 2))
+        _ = VTCompressionSessionPrepareToEncodeFrames(compressionSession)
+
+        self.compressionSession = compressionSession
+
+        let poolAttrs: [String: Any] = [:]
+        let pixelAttrs: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: targetWidth,
+            kCVPixelBufferHeightKey as String: targetHeight,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+        ]
+        var pool: CVPixelBufferPool?
+        _ = CVPixelBufferPoolCreate(kCFAllocatorDefault, poolAttrs as CFDictionary, pixelAttrs as CFDictionary, &pool)
+        pixelBufferPool = pool
+    }
+
+    /// Redimensiona (stretch simples, sem preservar aspect ratio — ver comentário no topo do
+    /// arquivo) o buffer nativo do ReplayKit pro tamanho negociado com o painel, e manda pro
+    /// encoder.
+    private func encode(pixelBuffer: CVPixelBuffer, presentationTime: CMTime) {
+        guard isRunning, let session = compressionSession else { return }
+
+        let sourceWidth = CVPixelBufferGetWidth(pixelBuffer)
+        let sourceHeight = CVPixelBufferGetHeight(pixelBuffer)
+        guard sourceWidth > 0, sourceHeight > 0 else { return }
+
+        var bufferToEncode = pixelBuffer
+        if sourceWidth != targetWidth || sourceHeight != targetHeight {
+            guard let pool = pixelBufferPool else { return }
+            var resized: CVPixelBuffer?
+            _ = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &resized)
+            guard let resizedBuffer = resized else { return }
+            let scaleX = CGFloat(targetWidth) / CGFloat(sourceWidth)
+            let scaleY = CGFloat(targetHeight) / CGFloat(sourceHeight)
+            let ciImage = CIImage(cvPixelBuffer: pixelBuffer).transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY))
+            ciContext.render(ciImage, to: resizedBuffer)
+            bufferToEncode = resizedBuffer
+        }
+
+        var flags = VTEncodeInfoFlags()
+        let duration = CMTime(value: 1, timescale: CMTimeScale(targetFPS))
+        _ = VTCompressionSessionEncodeFrame(
+            session,
+            imageBuffer: bufferToEncode,
+            presentationTimeStamp: presentationTime,
+            duration: duration,
+            frameProperties: nil,
+            sourceFrameRefcon: nil,
+            infoFlagsOut: &flags
+        )
+    }
+
+    // MARK: - Recebendo o resultado codificado (chamado pelo callback C no fim do arquivo)
+
+    fileprivate func handleEncodedSample(_ sampleBuffer: CMSampleBuffer) {
+        guard let dataBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
+
+        let isKeyframe = Self.isKeyframeSample(sampleBuffer)
+        var payload = Data()
+
+        if isKeyframe, let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer) {
+            if let paramSets = Self.parameterSetsAnnexB(from: formatDesc) {
+                cachedParameterSets = paramSets
+            }
+            if let paramSets = cachedParameterSets {
+                payload.append(paramSets)
+            }
+        }
+
+        guard let nalPayload = Self.annexBPayload(from: dataBuffer) else { return }
+        payload.append(nalPayload)
+
+        enqueue(EncodedFrame(data: payload, isKeyframe: isKeyframe))
+    }
+
+    private func enqueue(_ frame: EncodedFrame) {
+        pendingFrames.append(frame)
+        while pendingFrames.count > Self.maxQueuedFrames {
+            pendingFrames.removeFirst()
+        }
+    }
+
+    // MARK: - Conversão AVCC → Annex-B / extração SPS+PPS
+
+    private static func isKeyframeSample(_ sampleBuffer: CMSampleBuffer) -> Bool {
+        guard let attachmentsArray = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[CFString: Any]],
+              let attachments = attachmentsArray.first else {
+            return true // sem attachments = "not sync" não marcado = keyframe, convenção do VideoToolbox
+        }
+        let notSync = attachments[kCMSampleAttachmentKey_NotSync] as? Bool ?? false
+        return !notSync
+    }
+
+    /// Extrai SPS+PPS de um `CMFormatDescription` e monta um blob Annex-B com os dois
+    /// (start code + bytes, um atrás do outro) — equivalente ao que `q0.java` (`w()`) monta
+    /// no app oficial (ver seção 7.6).
+    private static func parameterSetsAnnexB(from formatDescription: CMFormatDescription) -> Data? {
+        var count = 0
+        var status = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+            formatDescription, parameterSetIndex: 0, parameterSetPointerOut: nil,
+            parameterSetSizeOut: nil, parameterSetCountOut: &count, nalUnitHeaderLengthOut: nil
+        )
+        guard status == noErr, count > 0 else { return nil }
+
+        var result = Data()
+        for index in 0..<count {
+            var pointer: UnsafePointer<UInt8>?
+            var size = 0
+            status = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                formatDescription, parameterSetIndex: index, parameterSetPointerOut: &pointer,
+                parameterSetSizeOut: &size, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil
+            )
+            guard status == noErr, let pointer else { continue }
+            result.append(contentsOf: [0x00, 0x00, 0x00, 0x01])
+            result.append(UnsafeBufferPointer(start: pointer, count: size))
+        }
+        return result.isEmpty ? nil : result
+    }
+
+    /// Converte o `CMBlockBuffer` de saída do VideoToolbox — AVCC (cada NAL prefixado por um
+    /// `int32` BIG-endian com o tamanho) — pro formato Annex-B (start code `00 00 00 01`) que
+    /// o painel espera na porta 10920 (ver seção 7.6). Lê o tamanho manualmente byte a byte
+    /// (sem `load(as:)`) pra não depender de alinhamento de memória do ponteiro retornado por
+    /// `CMBlockBufferGetDataPointer`.
+    private static func annexBPayload(from blockBuffer: CMBlockBuffer) -> Data? {
+        var totalLength = 0
+        var lengthAtOffset = 0
+        var dataPointer: UnsafeMutablePointer<Int8>?
+        let status = CMBlockBufferGetDataPointer(blockBuffer, atOffset: 0, lengthAtOffsetOut: &lengthAtOffset, totalLengthOut: &totalLength, dataPointerOut: &dataPointer)
+        guard status == noErr, let dataPointer, totalLength > 0, lengthAtOffset == totalLength else { return nil }
+
+        var result = Data()
+        result.reserveCapacity(totalLength + 16)
+        let bytes = UnsafeRawPointer(dataPointer).assumingMemoryBound(to: UInt8.self)
+        var offset = 0
+        while offset + 4 <= totalLength {
+            let nalLength = (Int(bytes[offset]) << 24) | (Int(bytes[offset + 1]) << 16) | (Int(bytes[offset + 2]) << 8) | Int(bytes[offset + 3])
+            offset += 4
+            guard nalLength > 0, offset + nalLength <= totalLength else { break }
+            result.append(contentsOf: [0x00, 0x00, 0x00, 0x01])
+            result.append(UnsafeBufferPointer(start: bytes + offset, count: nalLength))
+            offset += nalLength
+        }
+        return result.isEmpty ? nil : result
+    }
+}
+
+/// Callback C do `VTCompressionSession` — PRECISA ser uma função top-level (não pode ser
+/// closure capturando contexto, nem método de instância) porque VideoToolbox chama isso via
+/// ponteiro de função C puro (`@convention(c)`, inferido automaticamente aqui pela
+/// assinatura bater com `VTCompressionOutputCallback`). `refcon` carrega o
+/// `Unmanaged<MirrorVideoPipeline>` passado em `VTCompressionSessionCreate` — usamos
+/// `passUnretained` na criação (o pipeline é um singleton que nunca desaloca), então aqui é
+/// só reconstituir a referência sem dar retain extra.
+private func mirrorVideoCompressionOutputCallback(
+    outputCallbackRefCon: UnsafeMutableRawPointer?,
+    sourceFrameRefCon: UnsafeMutableRawPointer?,
+    status: OSStatus,
+    infoFlags: VTEncodeInfoFlags,
+    sampleBuffer: CMSampleBuffer?
+) {
+    guard status == noErr, let sampleBuffer, let refcon = outputCallbackRefCon else { return }
+    let pipeline = Unmanaged<MirrorVideoPipeline>.fromOpaque(refcon).takeUnretainedValue()
+    // Callback do VideoToolbox roda numa queue interna dele, não MainActor — CMSampleBuffer é
+    // CF-implicit-bridged (memória gerenciada automaticamente pelo Swift), seguro de capturar
+    // no Task e atravessar o salto de actor.
+    Task { @MainActor in
+        pipeline.handleEncodedSample(sampleBuffer)
+    }
+}
