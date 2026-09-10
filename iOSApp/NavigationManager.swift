@@ -61,8 +61,23 @@ public final class NavigationManager: NSObject, ObservableObject {
         locationManager.activityType = .automotiveNavigation
     }
 
+    /// Antes só pedia `.whenInUse` — suficiente pra rota/UI em primeiro plano, mas insuficiente
+    /// pro pedido do usuário de "guiar na moto sem depender do celular estar desbloqueado"
+    /// (ver ESTADO_DO_PROJETO.md seção 7.7): sem autorização `.authorizedAlways`, o iOS
+    /// simplesmente para de entregar `didUpdateLocations` assim que o app vai pra background/
+    /// tela bloqueada, e `allowsBackgroundLocationUpdates` (ligado em `beginTracking()`) nem
+    /// pode ser ativado sem ela. Pede `.whenInUse` primeiro (prompt inicial padrão) e, se já
+    /// concedido, pede o upgrade pra `.always` — é assim que a Apple espera o fluxo em 2
+    /// etapas (pedir Always direto de cara é rejeitado/ignorado pelo iOS).
     public func requestAuthorization() {
-        locationManager.requestWhenInUseAuthorization()
+        switch locationManager.authorizationStatus {
+        case .notDetermined:
+            locationManager.requestWhenInUseAuthorization()
+        case .authorizedWhenInUse:
+            locationManager.requestAlwaysAuthorization()
+        default:
+            break
+        }
     }
 
     // MARK: - Busca de destino
@@ -132,6 +147,17 @@ public final class NavigationManager: NSObject, ObservableObject {
     // MARK: - Tracking
 
     private func beginTracking() {
+        // Só funciona (não é rejeitado silenciosamente/não derruba o app) se `.authorizedAlways`
+        // JÁ tiver sido concedido E `UIBackgroundModes` incluir `location` (ver project.yml) —
+        // ambas são pré-requisito documentado da Apple pra essa propriedade. Sem `.always`
+        // (usuário só concedeu "Ao Usar o App"), a navegação simplesmente para de atualizar
+        // assim que a tela bloquear — mesma limitação de antes, só que sem crash.
+        if locationManager.authorizationStatus == .authorizedAlways {
+            locationManager.allowsBackgroundLocationUpdates = true
+            // Sem isso, o iOS pode pausar as atualizações sozinho se achar que o usuário
+            // "parou" (ex.: parado num sinal) — ruim pra navegação turn-by-turn.
+            locationManager.pausesLocationUpdatesAutomatically = false
+        }
         locationManager.startUpdatingLocation()
         updateTimer?.invalidate()
         // Mesma cadência do keepalive do handshake (3s) — suficiente pra UI de navegação,
@@ -274,6 +300,16 @@ extension NavigationManager: CLLocationManagerDelegate {
     public nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
         Task { @MainActor in
             self.state = .error(error.localizedDescription)
+        }
+    }
+
+    /// Log dedicado (não só o `logEvent` genérico do BLE) pra deixar claro, no log exportado
+    /// da aba Debug, exatamente qual autorização foi concedida — essencial pra diagnosticar se
+    /// "navegação parou ao bloquear a tela" é falta de `.authorizedAlways` ou outra causa.
+    public nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        let status = manager.authorizationStatus
+        Task { @MainActor in
+            FrameLogger.shared.logEvent("NavigationManager: autorização de localização mudou pra \(status.rawValue) (3=whenInUse, 4=always)")
         }
     }
 }

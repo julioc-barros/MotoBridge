@@ -38,6 +38,7 @@ final class MirrorVideoPipeline {
     private var targetHeight: Int = 480
     private var targetFPS: Int = 20
     private var targetBitRate: Int = 2_000_000
+    private static let maxBitRateCap: Int = 2_000_000
 
     private var isRunning = false
 
@@ -49,6 +50,14 @@ final class MirrorVideoPipeline {
 
     private static let maxQueuedFrames = 3
     private var pendingFrames: [EncodedFrame] = []
+
+    /// `true` assim que um keyframe entra na fila (ou logo após um flush) — controla se um
+    /// P-frame pode ser enfileirado. Ver comentário em `enqueue(_:)`.
+    private var hasDeliverableKeyframe = false
+    /// Pede pro encoder forçar o PRÓXIMO frame codificado a ser um keyframe (IDR), via
+    /// `kVTEncodeFrameOptionKey_ForceKeyFrame`. Setado no `start()` (garante que o 1º frame da
+    /// sessão já seja um IDR) e sempre que `enqueue(_:)` precisa descartar a fila por overflow.
+    private var forceKeyframeOnNextEncode = false
 
     private init() {}
 
@@ -62,7 +71,19 @@ final class MirrorVideoPipeline {
         targetWidth = width > 0 ? width : 1024
         targetHeight = height > 0 ? height : 480
         targetFPS = fps > 0 ? fps : 20
-        targetBitRate = bitRate > 0 ? bitRate : 2_000_000
+        let requestedBitRate = bitRate > 0 ? bitRate : 2_000_000
+        // Cap defensivo — teste de campo 2026-09-09 negociou 4194304bps (~4Mbps) e teve
+        // desconexões BLE recorrentes (~desconexão local/esperada, sem erro) toda vez que o
+        // vídeo estava fluindo, nunca com o BLE ocioso. Hipótese ainda não confirmada:
+        // contenção de rádio 2.4GHz entre o tráfego WiFi pesado do mirror e a conexão BLE
+        // (comum em chips combo BT+WiFi baratos, que é o perfil provável do painel). Reduzir o
+        // bitrate reduz o tráfego WiFi sustentado sem mudar o protocolo negociado — é uma
+        // mitigação experimental pro próximo teste de campo, não uma correção confirmada (ver
+        // ESTADO_DO_PROJETO.md).
+        targetBitRate = min(requestedBitRate, Self.maxBitRateCap)
+        if targetBitRate != requestedBitRate {
+            FrameLogger.shared.logEvent("MirrorVideoPipeline: bitRate pedido pelo painel (\(requestedBitRate)) capado pra \(targetBitRate) — mitigação experimental de possível contenção BLE/WiFi")
+        }
 
         guard recorder.isAvailable else {
             FrameLogger.shared.logEvent("MirrorVideoPipeline: RPScreenRecorder indisponível neste dispositivo — vídeo real não vai rolar, painel continua só com \"sem frame\"")
@@ -74,6 +95,8 @@ final class MirrorVideoPipeline {
 
         cachedParameterSets = nil
         pendingFrames.removeAll()
+        hasDeliverableKeyframe = false
+        forceKeyframeOnNextEncode = true
         isRunning = true
         recorder.isMicrophoneEnabled = false
         recorder.isCameraEnabled = false
@@ -122,6 +145,8 @@ final class MirrorVideoPipeline {
         pixelBufferPool = nil
         pendingFrames.removeAll()
         cachedParameterSets = nil
+        hasDeliverableKeyframe = false
+        forceKeyframeOnNextEncode = false
     }
 
     /// Chamado pelo handler de `REQ_RV_DATA_NEXT` (cmdType=114, porta 10920) — devolve e
@@ -206,12 +231,17 @@ final class MirrorVideoPipeline {
 
         var flags = VTEncodeInfoFlags()
         let duration = CMTime(value: 1, timescale: CMTimeScale(targetFPS))
+        var frameProperties: CFDictionary?
+        if forceKeyframeOnNextEncode {
+            frameProperties = [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary
+            forceKeyframeOnNextEncode = false
+        }
         _ = VTCompressionSessionEncodeFrame(
             session,
             imageBuffer: bufferToEncode,
             presentationTimeStamp: presentationTime,
             duration: duration,
-            frameProperties: nil,
+            frameProperties: frameProperties,
             sourceFrameRefcon: nil,
             infoFlagsOut: &flags
         )
@@ -240,11 +270,34 @@ final class MirrorVideoPipeline {
         enqueue(EncodedFrame(data: payload, isKeyframe: isKeyframe))
     }
 
+    /// Confirmado no log do teste de campo de 2026-09-09: dropar só o frame MAIS ANTIGO no
+    /// overflow (comportamento antigo) quebra a cadeia de predição H264 — P-frames dependem
+    /// sequencialmente uns dos outros, então o painel acaba recebendo P-frames "órfãos" sem
+    /// referência válida (o 1º frame que o painel recebeu na sessão já era assim, mandado
+    /// ~500ms ANTES do 1º keyframe real ter sido enfileirado). Isso é o que deixou "a tela bem
+    /// ruim de ver". Política nova: um keyframe sempre reinicia a fila do zero (ele já é
+    /// auto-decodificável, não precisa de nada antes dele); um P-frame só entra na fila se já
+    /// existir um keyframe "base" desde o último reset; e se a fila ainda assim estourar
+    /// (painel puxando — cmdType=114 — mais devagar do que a gente codifica), descarta tudo e
+    /// força um keyframe novo na próxima amostra em vez de deixar a corrupção se arrastar.
     private func enqueue(_ frame: EncodedFrame) {
-        pendingFrames.append(frame)
-        while pendingFrames.count > Self.maxQueuedFrames {
-            pendingFrames.removeFirst()
+        if frame.isKeyframe {
+            pendingFrames.removeAll()
+            pendingFrames.append(frame)
+            hasDeliverableKeyframe = true
+            return
         }
+        guard hasDeliverableKeyframe else {
+            // P-frame chegou antes de termos um keyframe base (ex.: logo após um flush) —
+            // descarta; o próximo keyframe forçado reabre a fila.
+            return
+        }
+        pendingFrames.append(frame)
+        guard pendingFrames.count > Self.maxQueuedFrames else { return }
+        pendingFrames.removeAll()
+        hasDeliverableKeyframe = false
+        forceKeyframeOnNextEncode = true
+        FrameLogger.shared.logEvent("MirrorVideoPipeline: fila de frames estourou (painel puxando mais devagar que o encode) — descartando tudo e forçando keyframe novo")
     }
 
     // MARK: - Conversão AVCC → Annex-B / extração SPS+PPS

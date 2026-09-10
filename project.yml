@@ -38,6 +38,11 @@ targets:
         LSSupportsOpeningDocumentsInPlace: true
         UIBackgroundModes:
           - bluetooth-central
+          # Necessário pra manter o COMMAND_NAVIGATE (turn-by-turn) rodando com o celular
+          # bloqueado (ver NavigationManager.allowsBackgroundLocationUpdates e
+          # ESTADO_DO_PROJETO.md seção 7.7) — sem isso, `allowsBackgroundLocationUpdates`
+          # não pode ser ativado e o iOS para as atualizações de localização ao bloquear.
+          - location
         NSBluetoothAlwaysUsageDescription: >
           O MotoBridge usa Bluetooth pra se conectar ao painel da moto e trocar
           dados de navegação/telemetria.

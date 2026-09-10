@@ -339,7 +339,19 @@ extension BLEManager: CBCentralManagerDelegate {
             // Deixa explícito no log se foi o painel que derrubou a conexão (error != nil,
             // ex.: depois de mandarmos o eco do cmd 89) ou se fomos nós que desconectamos
             // de propósito (error == nil, ex.: botão Desconectar).
-            let reason = error?.localizedDescription ?? "desconexão local/esperada"
+            // Antes só logava `localizedDescription` (ou o fallback "local/esperada" quando
+            // `error == nil`) — pouco pra diferenciar "nós cancelamos de propósito" de "o
+            // painel/rádio derrubou sem detalhe". Teste de campo 2026-09-09: 4 ciclos de
+            // conecta→espelha→desconecta, os 3 primeiros SEMPRE com error==nil (sugere
+            // cancelamento local, mas o único código que chama `cancelPeripheralConnection` é
+            // o botão Desconectar — não bateu com o timing), e SEMPRE só depois do vídeo
+            // começar a fluir pela ponte WiFi (nunca com o BLE ocioso). Hipótese: contenção de
+            // rádio 2.4GHz entre WiFi (mirror) e BLE. Logar domain+code do NSError agora pra
+            // o próximo teste dar o veredito (ex.: CBErrorDomain code 7 = peripheralDisconnected,
+            // code 6 = connectionTimeout, etc. — ver ESTADO_DO_PROJETO.md).
+            let nsError = error as NSError?
+            let reason = nsError.map { "\($0.localizedDescription) [domain=\($0.domain) code=\($0.code)]" }
+                ?? "desconexão local/esperada (error==nil — CoreBluetooth não deu detalhe)"
             FrameLogger.shared.logEvent("DESCONECTOU do painel: \(reason)")
             handshakeTimer?.invalidate()
             handshakeTimer = nil

@@ -158,6 +158,13 @@ private struct NavigationTab: View {
             List(results.indices, id: \.self) { index in
                 let item = results[index]
                 Button {
+                    // Pede o upgrade pra `.authorizedAlways` bem no momento em que a
+                    // navegação começa — é o momento natural/recomendado pela Apple pra esse
+                    // prompt (usuário acabou de pedir a feature que precisa dele), e cobre o
+                    // caso de `.onAppear` (ligado em ContentView) só ter conseguido o
+                    // `.whenInUse` inicial. Sem isso, guiar com o celular bloqueado não
+                    // funciona (ver ESTADO_DO_PROJETO.md seção 7.7).
+                    navigation.requestAuthorization()
                     Task { await navigation.startNavigation(to: item) }
                 } label: {
                     VStack(alignment: .leading) {
