@@ -105,4 +105,54 @@ public enum ECPDeviceAuth {
     public static func buildEchoResponse(payload: [UInt8]) throws -> [UInt8] {
         try ECPFrame.build(command: ECPCommand.deviceAuthAnnounce, payload: payload)
     }
+
+    /// Campos do payload do cmd 89 (`BleHandShakeInnerResponse`), confirmados byte a byte
+    /// contra captura real em ESTADO_DO_PROJETO.md seção 7.2: offsets `channel`(0-3, UInt32
+    /// little-endian — payload real começa com `67 AF 00 00`) / `uuid`(4-35, ASCII padded
+    /// com zeros) / `pwd`(36-67, ASCII padded com zeros) / `supportFunction`(68-71, UInt32
+    /// little-endian, bitmask) / `blesdk`(72, UInt8). `supportFunction` nunca foi lido até
+    /// 2026-09-10 — é a principal hipótese pra explicar por que os comandos do roadmap
+    /// (clima/altitude/GPS/genericMessage/guide) não produzem reação no painel: se o bit
+    /// correspondente não estiver setado, o painel pode estar ignorando esses comandos por
+    /// não anunciar suporte a eles (ver seção 7.9).
+    public struct BleHandShakeInnerResponse {
+        public let channel: UInt32
+        public let uuid: String
+        public let pwd: String
+        public let supportFunction: UInt32
+        public let blesdk: UInt8?
+    }
+
+    /// Extrai uma string ASCII de um range fixo do payload, cortando no primeiro byte nulo
+    /// (campos são C-strings dentro de um buffer padded de tamanho fixo).
+    private static func fixedString(_ payload: [UInt8], _ range: Range<Int>) -> String {
+        let trimmed = payload[range].prefix(while: { $0 != 0 })
+        return String(decoding: trimmed, as: UTF8.self)
+    }
+
+    private static func readUInt32LE(_ payload: [UInt8], at offset: Int) -> UInt32 {
+        UInt32(payload[offset])
+            | (UInt32(payload[offset + 1]) << 8)
+            | (UInt32(payload[offset + 2]) << 16)
+            | (UInt32(payload[offset + 3]) << 24)
+    }
+
+    /// Faz o parse do payload do cmd 89. Retorna nil se o payload for menor que o mínimo
+    /// necessário pra ler `supportFunction` (precisa de pelo menos 72 bytes, offsets 0-71);
+    /// `blesdk` (byte 72) é lido só se o payload tiver esse byte a mais.
+    public static func parseInnerResponse(_ payload: [UInt8]) -> BleHandShakeInnerResponse? {
+        guard payload.count >= 72 else { return nil }
+        let channel = readUInt32LE(payload, at: 0)
+        let uuid = fixedString(payload, 4..<36)
+        let pwd = fixedString(payload, 36..<68)
+        let supportFunction = readUInt32LE(payload, at: 68)
+        let blesdk: UInt8? = payload.count > 72 ? payload[72] : nil
+        return BleHandShakeInnerResponse(
+            channel: channel,
+            uuid: uuid,
+            pwd: pwd,
+            supportFunction: supportFunction,
+            blesdk: blesdk
+        )
+    }
 }

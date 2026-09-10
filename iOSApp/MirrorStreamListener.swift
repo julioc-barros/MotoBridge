@@ -170,6 +170,16 @@ public final class MirrorStreamListener {
         Channel(label: "Pxc", port: 10922),
     ]
 
+    /// Queue dedicada pra I/O de rede das 3 portas — 2026-09-10, estabilização do Mirror (ver
+    /// ESTADO_DO_PROJETO.md). Antes `listener.start`/`connection.start` usavam `queue: .main`:
+    /// isso faz o próprio Network.framework (não só o nosso callback) processar leitura/escrita
+    /// na main thread, inclusive o envio de frames de vídeo de até ~76KB. Teste de campo de
+    /// 2026-09-10 viu desconexões BLE (Bug B) só durante espelhamento ativo — hipótese principal
+    /// é contenção de main thread entre esse I/O + o encode do MirrorVideoPipeline + o keepalive
+    /// do BLEManager. Handlers já saltam pra `@MainActor` via `Task` internamente pra mexer no
+    /// estado da classe, então mudar só a queue de entrega/I/O não muda nenhuma lógica.
+    private static let networkQueue = DispatchQueue(label: "com.motobridge.mirror.net", qos: .userInitiated)
+
     private var listeners: [NWListener] = []
     private var connections: [ObjectIdentifier: NWConnection] = [:]
     private var recvBuffers: [ObjectIdentifier: Data] = [:]
@@ -236,7 +246,7 @@ public final class MirrorStreamListener {
                     self?.accept(connection, channel: channel)
                 }
             }
-            listener.start(queue: .main)
+            listener.start(queue: Self.networkQueue)
         } catch {
             FrameLogger.shared.logEvent("MirrorStream[\(channel.label):\(channel.port)]: erro ao criar listener — \(error.localizedDescription)")
         }
@@ -262,7 +272,7 @@ public final class MirrorStreamListener {
                 }
             }
         }
-        connection.start(queue: .main)
+        connection.start(queue: Self.networkQueue)
         receive(on: connection, channel: channel)
     }
 

@@ -94,11 +94,26 @@ public final class BLEManager: NSObject, ObservableObject {
     /// (ex.: a camada de telemetria). Publicado via Combine pra não travar o BLE thread.
     public let incomingFrames = PassthroughSubject<ECPFrame.Parsed, Never>()
 
+    /// Queue dedicada pro CBCentralManager — 2026-09-08→2026-09-10: antes usava `queue: nil`
+    /// (delegate entregue na main queue). Teste de campo de 2026-09-10 mostrou desconexões
+    /// (Bug B, ver ESTADO_DO_PROJETO.md seção 7.8/7.9) só durante espelhamento de vídeo ativo,
+    /// nunca com BLE ocioso — hipótese principal agora é contenção na MAIN THREAD/MainActor
+    /// (CoreImage/VideoToolbox do MirrorVideoPipeline + I/O de rede do MirrorStreamListener
+    /// competindo com o processamento BLE pelo mesmo thread único). Dar ao CoreBluetooth uma
+    /// queue própria evita que a ENTREGA dos callbacks (didDiscover/didUpdateValueFor/etc.)
+    /// fique presa atrás de trabalho pesado de vídeo — cada callback continua saltando pro
+    /// MainActor via `Task` logo em seguida (só a entrega inicial muda de thread).
+    private let bleQueue = DispatchQueue(label: "com.motobridge.ble", qos: .userInitiated)
     private var centralManager: CBCentralManager!
     private var panelPeripheral: CBPeripheral?
     private var writeCharacteristic: CBCharacteristic?
     private let assembler = ECPFrameAssembler()
-    private var handshakeTimer: Timer?
+    /// Queue dedicada pro timer de keepalive (cmd80) — ver `startHandshakeLoop()`. Trocado de
+    /// `Timer` (dependia do RunLoop da main thread, que pode ficar ocupado ou entrar em modos
+    /// que atrasam timers) pra `DispatchSourceTimer` numa queue própria — 2026-09-10,
+    /// estabilização do Mirror.
+    private let handshakeQueue = DispatchQueue(label: "com.motobridge.ble.handshake", qos: .userInitiated)
+    private var handshakeTimerSource: DispatchSourceTimer?
     /// Timer de fallback: se depois de X segundos filtrando pelo UUID de 16 bits
     /// (`advertisedServiceUUID`) nada aparecer, reescaneia sem filtro nenhum e casa
     /// pelo prefixo do nome (`expectedNamePrefix`). Existe pra cobrir o caso de uma
@@ -127,7 +142,7 @@ public final class BLEManager: NSObject, ObservableObject {
     public init(phoneID: String) {
         self.phoneID = phoneID
         super.init()
-        centralManager = CBCentralManager(delegate: self, queue: nil)
+        centralManager = CBCentralManager(delegate: self, queue: bleQueue)
         observeAppLifecycle()
         NetworkDiagnostics.shared.start()
     }
@@ -210,8 +225,8 @@ public final class BLEManager: NSObject, ObservableObject {
         reconnectTimer = nil
         fallbackScanTimer?.invalidate()
         fallbackScanTimer = nil
-        handshakeTimer?.invalidate()
-        handshakeTimer = nil
+        handshakeTimerSource?.cancel()
+        handshakeTimerSource = nil
         didOfferWifiBridge = false
         didAttemptPanelWifiJoin = false
         mirrorBridge.disconnect()
@@ -285,16 +300,34 @@ public final class BLEManager: NSObject, ObservableObject {
     private func startHandshakeLoop() {
         // Réplica do comportamento observado na captura: um ping (cmd 80) a cada ~poucos
         // segundos até receber status=2; continuar mandando como keepalive depois disso.
-        handshakeTimer?.invalidate()
-        handshakeTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
-            guard let self else { return }
+        // DispatchSourceTimer numa queue própria (não Timer/RunLoop da main thread) — ver
+        // comentário de `handshakeQueue` acima.
+        handshakeTimerSource?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: handshakeQueue)
+        timer.schedule(deadline: .now(), repeating: 3.0)
+        timer.setEventHandler { [weak self] in
+            let firedAt = Date()
             Task { @MainActor in
+                guard let self else { return }
+                // 2026-09-10: mede o atraso entre o timer disparar (na `handshakeQueue`, fora
+                // da main thread) e este Task realmente rodar no MainActor — prova direta (ou
+                // não) de que as mudanças de estabilização (queues dedicadas pro BLE/mirror,
+                // DispatchSourceTimer em vez de Timer/RunLoop) reduziram a contenção do
+                // MainActor suspeita como causa do Bug B (ver ESTADO_DO_PROJETO.md seção
+                // 7.8/7.9/(7)). Só loga acima de 150ms pra não encher o log com entradas de
+                // rotina a cada 3s — o interessante é quando o MainActor demora a pegar o
+                // Task, não o caso comum.
+                let delay = Date().timeIntervalSince(firedAt)
+                if delay > 0.15 {
+                    FrameLogger.shared.logEvent(String(format: "keepalive: MainActor demorou %.0fms pra rodar após o timer disparar", delay * 1000))
+                }
                 if let ping = try? ECPHandshake.buildHandshakePing() {
                     self.send(ping)
                 }
             }
         }
-        handshakeTimer?.fire()
+        timer.resume()
+        handshakeTimerSource = timer
     }
 }
 
@@ -371,8 +404,8 @@ extension BLEManager: CBCentralManagerDelegate {
             let reason = nsError.map { "\($0.localizedDescription) [domain=\($0.domain) code=\($0.code)]" }
                 ?? "desconexão local/esperada (error==nil — CoreBluetooth não deu detalhe)"
             FrameLogger.shared.logEvent("DESCONECTOU do painel: \(reason)")
-            handshakeTimer?.invalidate()
-            handshakeTimer = nil
+            handshakeTimerSource?.cancel()
+            handshakeTimerSource = nil
             writeCharacteristic = nil
             panelPeripheral = nil
             state = .disconnected(reason: error?.localizedDescription)
@@ -454,11 +487,25 @@ extension BLEManager: CBPeripheralDelegate {
                     MirrorStreamListener.shared.start()
                     mirrorBridge.connect(toPanelIP: ip)
                 }
-                // Teste experimental (2026-09-08): ecoar cmd 89 de volta — ver ECPHandshake.swift
-                // (ECPDeviceAuth) e ESTADO_DO_PROJETO.md pra hipótese completa.
-                if frame.command == ECPCommand.deviceAuthAnnounce,
-                   let echo = try? ECPDeviceAuth.buildEchoResponse(payload: frame.payload) {
-                    send(echo)
+                if frame.command == ECPCommand.deviceAuthAnnounce {
+                    // 2026-09-10: logar supportFunction (bitmask, offset 68-71) — nunca lido
+                    // até agora. Principal hipótese pra explicar por que comandos do roadmap
+                    // (clima/altitude/GPS/genericMessage/guide) não produzem reação no painel
+                    // (ver ESTADO_DO_PROJETO.md seção 7.9). Log em hex/binário além de decimal
+                    // pra facilitar inspecionar bit a bit depois do teste.
+                    if let inner = ECPDeviceAuth.parseInnerResponse(frame.payload) {
+                        let hex = String(format: "0x%08X", inner.supportFunction)
+                        let binary = String(inner.supportFunction, radix: 2)
+                        FrameLogger.shared.logEvent("cmd89 supportFunction=\(inner.supportFunction) (\(hex), bin=\(binary)) blesdk=\(inner.blesdk.map(String.init) ?? "?")")
+                    } else {
+                        FrameLogger.shared.logEvent("cmd89: payload curto demais pra ler supportFunction (\(frame.payload.count) bytes)")
+                    }
+                    // Teste experimental (2026-09-08): ecoar cmd 89 de volta — ver
+                    // ECPHandshake.swift (ECPDeviceAuth) e ESTADO_DO_PROJETO.md pra hipótese
+                    // completa.
+                    if let echo = try? ECPDeviceAuth.buildEchoResponse(payload: frame.payload) {
+                        send(echo)
+                    }
                 }
             }
         }

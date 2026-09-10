@@ -4,6 +4,8 @@ import VideoToolbox
 import CoreMedia
 import CoreVideo
 import CoreImage
+import Metal
+import UIKit
 
 /// Pipeline de captura+codificação de vídeo H264 REAL pra alimentar a porta 10920 (ver
 /// `MirrorStreamListener.swift` e `ESTADO_DO_PROJETO.md` seção 7.6). Usa ReplayKit em modo
@@ -32,13 +34,32 @@ final class MirrorVideoPipeline {
     private let recorder = RPScreenRecorder.shared()
     private var compressionSession: VTCompressionSession?
     private var pixelBufferPool: CVPixelBufferPool?
-    private let ciContext = CIContext()
+    /// 2026-09-10, estabilização do Mirror (ver ESTADO_DO_PROJETO.md): antes era `CIContext()`
+    /// puro, que não garante backend Metal. O resize por CoreImage roda na MainActor a cada
+    /// frame aceito (ver `encode(pixelBuffer:presentationTime:)`) — um `CIContext` não acelerado
+    /// custa CPU real nesse thread, competindo com o BLE pela main thread (hipótese principal do
+    /// Bug B, ver seção 7.8/7.9). Força Metal explicitamente (com fallback pro default caso o
+    /// dispositivo não tenha Metal, o que não deve acontecer em nenhum iPhone suportado) e pula
+    /// color management (`workingColorSpace: NSNull()`) — desnecessário pra um stretch simples de
+    /// BGRA que vai direto pro encoder H264.
+    private let ciContext: CIContext = {
+        let options: [CIContextOption: Any] = [.useSoftwareRenderer: false, .workingColorSpace: NSNull()]
+        if let device = MTLCreateSystemDefaultDevice() {
+            return CIContext(mtlDevice: device, options: options)
+        }
+        return CIContext(options: options)
+    }()
 
     private var targetWidth: Int = 1024
     private var targetHeight: Int = 480
     private var targetFPS: Int = 20
     private var targetBitRate: Int = 2_000_000
-    private static let maxBitRateCap: Int = 2_000_000
+    // Reduzido de 2_000_000 pra 1_500_000 em 2026-09-10 (estabilização do Mirror) — margem de
+    // segurança extra além do DataRateLimits (ver `setUpCompressionSession()`): menos tráfego
+    // WiFi sustentado e menos trabalho de encode por segundo, ambos candidatos a contenção com o
+    // BLE. Painel é um mostrador pequeno (1024x480, conteúdo majoritariamente estático) — deve
+    // continuar legível.
+    private static let maxBitRateCap: Int = 1_500_000
 
     private var isRunning = false
 
@@ -62,6 +83,14 @@ final class MirrorVideoPipeline {
     /// `kVTEncodeFrameOptionKey_ForceKeyFrame`. Setado no `start()` (garante que o 1º frame da
     /// sessão já seja um IDR) e sempre que `enqueue(_:)` precisa descartar a fila por overflow.
     private var forceKeyframeOnNextEncode = false
+
+    /// Contador de frames REALMENTE codificados (não os descartados pelo throttle de FPS) —
+    /// 2026-09-10, adicionado junto com o overlay de debug (ver `encode(pixelBuffer:presentationTime:)`)
+    /// pra dar confirmação visual direta, na tela física do painel, de que o vídeo está sendo
+    /// decodificado/exibido — até agora só tínhamos confirmação de frames saindo pela porta
+    /// 10920 via log, nunca confirmação de que o painel de fato mostra eles (ver
+    /// ESTADO_DO_PROJETO.md seção 7.9, item "(6)"). Resetado a cada `start()`.
+    private var frameCounter: Int = 0
 
     private init() {}
 
@@ -102,6 +131,7 @@ final class MirrorVideoPipeline {
         hasDeliverableKeyframe = false
         forceKeyframeOnNextEncode = true
         lastAcceptedPresentationTime = nil
+        frameCounter = 0
         isRunning = true
         recorder.isMicrophoneEnabled = false
         recorder.isCameraEnabled = false
@@ -153,6 +183,7 @@ final class MirrorVideoPipeline {
         hasDeliverableKeyframe = false
         forceKeyframeOnNextEncode = false
         lastAcceptedPresentationTime = nil
+        frameCounter = 0
     }
 
     /// Chamado pelo handler de `REQ_RV_DATA_NEXT` (cmdType=114, porta 10920) — devolve e
@@ -194,6 +225,17 @@ final class MirrorVideoPipeline {
         _ = VTSessionSetProperty(compressionSession, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Baseline_AutoLevel)
         _ = VTSessionSetProperty(compressionSession, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         _ = VTSessionSetProperty(compressionSession, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: targetBitRate))
+        // AverageBitRate é só uma META SUAVE — não limita o tamanho de um frame/keyframe
+        // individual. Teste de campo de 2026-09-10 viu keyframes de 20-76KB apesar do cap médio
+        // de 2Mbps, provavelmente contribuindo pra picos de trabalho (encode + envio TCP) que
+        // competem com o BLE pela main thread. DataRateLimits capa qualquer janela de 1s a
+        // 1.5x a taxa média configurada — força o encoder a quantizar mais keyframes grandes em
+        // vez de deixar o pico passar. 2026-09-10, estabilização do Mirror.
+        let dataRateLimits: [NSNumber] = [
+            NSNumber(value: Int(Double(targetBitRate) / 8.0 * 1.5)), // bytes por janela
+            NSNumber(value: 1), // janela em segundos
+        ]
+        _ = VTSessionSetProperty(compressionSession, key: kVTCompressionPropertyKey_DataRateLimits, value: dataRateLimits as CFArray)
         _ = VTSessionSetProperty(compressionSession, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: targetFPS))
         _ = VTSessionSetProperty(compressionSession, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: targetFPS * 2))
         _ = VTCompressionSessionPrepareToEncodeFrames(compressionSession)
@@ -213,8 +255,12 @@ final class MirrorVideoPipeline {
     }
 
     /// Redimensiona (stretch simples, sem preservar aspect ratio — ver comentário no topo do
-    /// arquivo) o buffer nativo do ReplayKit pro tamanho negociado com o painel, e manda pro
-    /// encoder.
+    /// arquivo) o buffer nativo do ReplayKit pro tamanho negociado com o painel, sobrepõe um
+    /// overlay de debug (contador de frame + timestamp, ver `overlayImage(text:)`/
+    /// `frameCounter`) e manda pro encoder. 2026-09-10: passa a sempre alocar um buffer novo
+    /// do `pixelBufferPool` (antes só fazia isso quando precisava redimensionar) — o overlay
+    /// precisa desenhar em cima de ALGUM buffer, e não dá pra escrever de volta no buffer
+    /// original da ReplayKit (ela pode reusar/ter referência interna a ele).
     private func encode(pixelBuffer: CVPixelBuffer, presentationTime: CMTime) {
         guard isRunning, let session = compressionSession else { return }
 
@@ -242,18 +288,31 @@ final class MirrorVideoPipeline {
         let sourceHeight = CVPixelBufferGetHeight(pixelBuffer)
         guard sourceWidth > 0, sourceHeight > 0 else { return }
 
-        var bufferToEncode = pixelBuffer
+        guard let pool = pixelBufferPool else { return }
+        var outputBuffer: CVPixelBuffer?
+        _ = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &outputBuffer)
+        guard let bufferToEncode = outputBuffer else { return }
+
+        var sourceImage = CIImage(cvPixelBuffer: pixelBuffer)
         if sourceWidth != targetWidth || sourceHeight != targetHeight {
-            guard let pool = pixelBufferPool else { return }
-            var resized: CVPixelBuffer?
-            _ = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &resized)
-            guard let resizedBuffer = resized else { return }
             let scaleX = CGFloat(targetWidth) / CGFloat(sourceWidth)
             let scaleY = CGFloat(targetHeight) / CGFloat(sourceHeight)
-            let ciImage = CIImage(cvPixelBuffer: pixelBuffer).transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY))
-            ciContext.render(ciImage, to: resizedBuffer)
-            bufferToEncode = resizedBuffer
+            sourceImage = sourceImage.transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY))
         }
+
+        // Overlay de debug (contador de frame + timestamp) burned-in — 2026-09-10, dá
+        // confirmação visual direta no painel físico de que o vídeo está sendo
+        // decodificado/exibido (ver comentário de `frameCounter` e ESTADO_DO_PROJETO.md
+        // seção 7.9). Canto superior esquerdo, 8pt de margem.
+        frameCounter += 1
+        let overlayText = "#\(frameCounter) t=\(String(format: "%.2f", CMTimeGetSeconds(presentationTime)))s"
+        let overlay = Self.overlayImage(text: overlayText)
+        let positionedOverlay = overlay.transformed(by: CGAffineTransform(
+            translationX: 8,
+            y: CGFloat(targetHeight) - overlay.extent.height - 8
+        ))
+        let composited = positionedOverlay.composited(over: sourceImage)
+        ciContext.render(composited, to: bufferToEncode)
 
         var flags = VTEncodeInfoFlags()
         var frameProperties: CFDictionary?
@@ -270,6 +329,28 @@ final class MirrorVideoPipeline {
             sourceFrameRefcon: nil,
             infoFlagsOut: &flags
         )
+    }
+
+    /// Renderiza texto branco sobre fundo preto semi-transparente como uma `CIImage`, pro
+    /// overlay de debug (ver `encode(pixelBuffer:presentationTime:)`). `format.scale = 1` é
+    /// importante: sem isso o `UIGraphicsImageRenderer` usa a escala da tela do device
+    /// (2x/3x), gerando uma imagem com mais pixels do que o `size` (em pontos) pedido — o que
+    /// desalinharia a composição, já que o `CIImage` de origem (do `CVPixelBuffer`) está em
+    /// espaço de pixels puro, sem noção de "pontos" de UIKit.
+    private static func overlayImage(text: String) -> CIImage {
+        let font = UIFont.monospacedSystemFont(ofSize: 26, weight: .bold)
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: UIColor.white,
+            .backgroundColor: UIColor.black.withAlphaComponent(0.55),
+        ]
+        let attributed = NSAttributedString(string: " \(text) ", attributes: attributes)
+        let size = attributed.size()
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
+        let rendered = renderer.image { _ in attributed.draw(at: .zero) }
+        return CIImage(image: rendered) ?? CIImage.empty()
     }
 
     // MARK: - Recebendo o resultado codificado (chamado pelo callback C no fim do arquivo)
