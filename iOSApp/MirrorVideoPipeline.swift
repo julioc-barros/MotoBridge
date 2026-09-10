@@ -106,7 +106,54 @@ final class MirrorVideoPipeline {
     /// — só pra logar sem spam (loga a cada N pulos). Resetado a cada `start()`.
     private var backpressureSkipCount = 0
 
-    private init() {}
+    /// 2026-09-10, análise do 15º teste de campo: no ciclo 2 (dos 3 do log), o app foi pra
+    /// background por ~4.6s com a captura ativa — a entrega de frames parou exatamente nesse
+    /// momento e NUNCA voltou, mesmo depois do app voltar pro foreground 4.6s depois (o
+    /// detector de "gap grande" chegou a logar uma "recuperação" às 15:19:31.646, mas nenhum
+    /// frame real foi entregue depois disso — só "sem frame disponível" até a desconexão). A
+    /// captura in-app do ReplayKit (`RPScreenRecorder.startCapture`, sem Broadcast Upload
+    /// Extension) grava a UI do PRÓPRIO app — quando ele sai de foreground não tem mais UI
+    /// própria pra capturar, e a sessão não retoma sozinha quando o app volta. Guarda os
+    /// últimos parâmetros negociados pra poder reiniciar a captura do zero ao voltar do
+    /// background.
+    private var lastRequestedBitRate: Int = 2_000_000
+    private var foregroundObserver: NSObjectProtocol?
+
+    private init() {
+        // Observer via bloco (não selector) porque essa classe não herda de NSObject — o
+        // token retornado é guardado só por disciplina (o singleton nunca é desalocado, então
+        // nunca precisa remover o observer, mas guardar evita warning de resultado não-usado).
+        foregroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.handleForeground()
+            }
+        }
+    }
+
+    /// Ver comentário de `foregroundObserver`. Reinicia a captura ReplayKit do zero quando o
+    /// app volta pro foreground com uma sessão de mirror supostamente ativa, já que a captura
+    /// in-app não retoma frames sozinha depois de um período em background. Espera meio
+    /// segundo antes de reiniciar pra dar tempo do `stopCapture` disparado por `stop()`
+    /// terminar no nível do OS antes de chamar `recorder.startCapture` de novo — não
+    /// confirmado em teste de campo ainda (sem compilador local), é uma mitigação best-effort
+    /// pro próximo teste, não uma correção validada.
+    private func handleForeground() {
+        guard isRunning else { return }
+        FrameLogger.shared.logEvent("MirrorVideoPipeline: app voltou ao foreground com captura ativa — reiniciando ReplayKit (captura in-app não retoma frames sozinha após background)")
+        let width = targetWidth
+        let height = targetHeight
+        let fps = targetFPS
+        let bitRate = lastRequestedBitRate
+        stop()
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            self.start(width: width, height: height, bitRate: bitRate, fps: fps)
+        }
+    }
 
     // MARK: - Controle
 
@@ -128,6 +175,7 @@ final class MirrorVideoPipeline {
         // mitigação experimental pro próximo teste de campo, não uma correção confirmada (ver
         // ESTADO_DO_PROJETO.md).
         targetBitRate = min(requestedBitRate, Self.maxBitRateCap)
+        lastRequestedBitRate = requestedBitRate
         if targetBitRate != requestedBitRate {
             FrameLogger.shared.logEvent("MirrorVideoPipeline: bitRate pedido pelo painel (\(requestedBitRate)) capado pra \(targetBitRate) — mitigação experimental de possível contenção BLE/WiFi")
         }

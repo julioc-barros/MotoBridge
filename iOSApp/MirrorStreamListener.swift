@@ -224,7 +224,23 @@ public final class MirrorStreamListener {
     private func startListener(for channel: Channel) {
         guard let port = NWEndpoint.Port(rawValue: channel.port) else { return }
         do {
-            let params = NWParameters.tcp
+            // 2026-09-10, análise do 15º teste de campo: em 2 dos 3 ciclos de mirror, o painel
+            // parou de mandar REQ_RV_DATA_NEXT (10920) alguns segundos antes da desconexão
+            // manual, sem nenhum erro/cancelamento logado do lado da conexão — assinatura
+            // clássica de socket TCP morto silenciosamente (ex.: hiccup momentâneo de WiFi) que
+            // o `NWParameters.tcp` default não detecta rápido (TCP sem keepalive pode ficar
+            // "pendurado" por minutos antes do SO desistir). Habilita keepalive agressivo pra
+            // detectar isso em poucos segundos — quando o socket morre, `connection.
+            // stateUpdateHandler` recebe `.failed` e já limpa `connections`/`recvBuffers` (ver
+            // `accept(_:channel:)`), o que deixa o listener pronto pra aceitar uma reconexão
+            // nova do painel em vez de ficar esperando pra sempre por pulls que não vêm mais.
+            // Mitigação best-effort pro próximo teste, não confirmada (sem compilador local).
+            let tcpOptions = NWProtocolTCP.Options()
+            tcpOptions.enableKeepalive = true
+            tcpOptions.keepaliveIdle = 3
+            tcpOptions.keepaliveCount = 3
+            tcpOptions.keepaliveInterval = 1
+            let params = NWParameters(tls: nil, tcp: tcpOptions)
             params.allowLocalEndpointReuse = true
             let listener = try NWListener(using: params, on: port)
             listeners.append(listener)

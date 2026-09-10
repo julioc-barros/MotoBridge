@@ -220,6 +220,8 @@ public final class BLEManager: NSObject, ObservableObject {
     }
 
     public func disconnect() {
+        FrameLogger.shared.logEvent("BLEManager.disconnect() chamado — call stack: "
+            + Thread.callStackSymbols.prefix(6).joined(separator: " | "))
         userInitiatedDisconnect = true
         reconnectTimer?.invalidate()
         reconnectTimer = nil

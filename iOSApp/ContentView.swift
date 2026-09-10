@@ -65,7 +65,10 @@ private struct ConnectionTab: View {
                     }
                     .disabled(isBusy)
 
-                    Button(role: .destructive, action: { ble.disconnect() }) {
+                    Button(role: .destructive, action: {
+                        FrameLogger.shared.logEvent("UI: usuário tocou o botão \"Desconectar\"")
+                        ble.disconnect()
+                    }) {
                         Label("Desconectar", systemImage: "xmark.circle")
                     }
                 }
