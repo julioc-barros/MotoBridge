@@ -92,6 +92,20 @@ final class MirrorVideoPipeline {
     /// ESTADO_DO_PROJETO.md seção 7.9, item "(6)"). Resetado a cada `start()`.
     private var frameCounter: Int = 0
 
+    /// `true` só depois que o `completionHandler` do `recorder.startCapture` confirma sucesso
+    /// — 2026-09-10, corrige a race `stopCapture erro — Falha devido a tentativa de parar uma
+    /// gravação que não estava em estado de gravação` (vista no teste de campo, ver
+    /// ESTADO_DO_PROJETO.md seção 7.9 item "(10)"): `isRunning` vira `true` SINCRONAMENTE em
+    /// `start()`, antes do ReplayKit confirmar que a gravação de fato começou no nível do OS.
+    /// Se `stop()` for chamado nesse meio-tempo (ex.: painel manda STOP logo depois de START,
+    /// ou a cascata mirror-falha aciona um stop rápido), `recorder.stopCapture` era chamado
+    /// mesmo sem gravação real rodando ainda, e o ReplayKit reporta erro. Ver `start()`/`stop()`.
+    private var captureConfirmedStarted = false
+
+    /// Contador de frames pulados por backpressure (ver `encode(pixelBuffer:presentationTime:)`)
+    /// — só pra logar sem spam (loga a cada N pulos). Resetado a cada `start()`.
+    private var backpressureSkipCount = 0
+
     private init() {}
 
     // MARK: - Controle
@@ -132,6 +146,8 @@ final class MirrorVideoPipeline {
         forceKeyframeOnNextEncode = true
         lastAcceptedPresentationTime = nil
         frameCounter = 0
+        backpressureSkipCount = 0
+        captureConfirmedStarted = false
         isRunning = true
         recorder.isMicrophoneEnabled = false
         recorder.isCameraEnabled = false
@@ -150,11 +166,29 @@ final class MirrorVideoPipeline {
             }
         }, completionHandler: { [weak self] error in
             Task { @MainActor in
+                guard let self else { return }
                 if let error {
                     FrameLogger.shared.logEvent("MirrorVideoPipeline: startCapture falhou — \(error.localizedDescription)")
-                    self?.isRunning = false
+                    self.isRunning = false
+                    self.captureConfirmedStarted = false
                 } else {
                     FrameLogger.shared.logEvent("MirrorVideoPipeline: startCapture OK, capturando")
+                    self.captureConfirmedStarted = true
+                    if !self.isRunning {
+                        // `stop()` já foi chamado antes dessa confirmação chegar (ver
+                        // comentário de `captureConfirmedStarted`) — a gravação só começou de
+                        // verdade agora no OS, então só agora dá pra parar ela de verdade.
+                        self.captureConfirmedStarted = false
+                        self.recorder.stopCapture { error in
+                            Task { @MainActor in
+                                if let error {
+                                    FrameLogger.shared.logEvent("MirrorVideoPipeline: stopCapture (pós-confirmação tardia) erro — \(error.localizedDescription)")
+                                } else {
+                                    FrameLogger.shared.logEvent("MirrorVideoPipeline: stopCapture (pós-confirmação tardia) OK")
+                                }
+                            }
+                        }
+                    }
                 }
             }
         })
@@ -164,14 +198,24 @@ final class MirrorVideoPipeline {
     func stop() {
         guard isRunning else { return }
         isRunning = false
-        recorder.stopCapture { error in
-            Task { @MainActor in
-                if let error {
-                    FrameLogger.shared.logEvent("MirrorVideoPipeline: stopCapture erro — \(error.localizedDescription)")
-                } else {
-                    FrameLogger.shared.logEvent("MirrorVideoPipeline: captura parada")
+        // 2026-09-10: só chama `recorder.stopCapture` se o `startCapture` já confirmou que a
+        // gravação realmente começou no OS (ver `captureConfirmedStarted`) — corrige a race
+        // `stopCapture erro — Falha devido a tentativa de parar uma gravação que não estava em
+        // estado de gravação` vista no teste de campo. Se ainda não confirmou, o
+        // `completionHandler` de `start()` cuida de parar quando (e se) a confirmação chegar.
+        if captureConfirmedStarted {
+            captureConfirmedStarted = false
+            recorder.stopCapture { error in
+                Task { @MainActor in
+                    if let error {
+                        FrameLogger.shared.logEvent("MirrorVideoPipeline: stopCapture erro — \(error.localizedDescription)")
+                    } else {
+                        FrameLogger.shared.logEvent("MirrorVideoPipeline: captura parada")
+                    }
                 }
             }
+        } else {
+            FrameLogger.shared.logEvent("MirrorVideoPipeline: stop() chamado antes do startCapture confirmar início — pulando stopCapture (será tratado pelo completionHandler de start() se a confirmação ainda chegar)")
         }
         if let session = compressionSession {
             VTCompressionSessionInvalidate(session)
@@ -278,11 +322,43 @@ final class MirrorVideoPipeline {
         // Fix: descarta (não codifica) frames que chegam antes do intervalo nominal de
         // `targetFPS` — a ReplayKit continua entregando rápido, a gente só ignora o excesso.
         let duration = CMTime(value: 1, timescale: CMTimeScale(targetFPS))
-        if let last = lastAcceptedPresentationTime,
-           CMTimeCompare(CMTimeSubtract(presentationTime, last), duration) < 0 {
-            return
+        if let last = lastAcceptedPresentationTime {
+            let deltaSeconds = CMTimeGetSeconds(CMTimeSubtract(presentationTime, last))
+            // 2026-09-10: descontinuidade de timestamp (presentationTime andou pra trás, ou
+            // pulou tanto pra frente que não faz sentido como frame nativo da ReplayKit) —
+            // ANTES disso, um valor anômalo travava `lastAcceptedPresentationTime` num patamar
+            // alto pra sempre: toda comparação seguinte dava "cedo demais" e o encode parava de
+            // vez, silenciosamente (sem log nenhum). Hipótese principal pro stall de ~55s visto
+            // no teste de campo 2026-09-10 (ver ESTADO_DO_PROJETO.md seção 7.9 item "(10)").
+            // Reseta em vez de confiar cegamente na comparação, e loga os dois casos (volta no
+            // tempo, ou gap grande = pipeline travou e se recuperou sozinho) pra dar visibilidade
+            // no próximo teste de campo.
+            if deltaSeconds < 0 {
+                FrameLogger.shared.logEvent(String(format: "MirrorVideoPipeline: presentationTime andou pra trás (%.3fs) — resetando throttle de FPS pra não travar o encode", deltaSeconds))
+                lastAcceptedPresentationTime = nil
+            } else if deltaSeconds > 2.0 {
+                FrameLogger.shared.logEvent(String(format: "MirrorVideoPipeline: gap grande entre frames aceitos (%.2fs) — pipeline pode ter travado e se recuperou", deltaSeconds))
+            } else if CMTimeCompare(CMTimeSubtract(presentationTime, last), duration) < 0 {
+                return
+            }
         }
         lastAcceptedPresentationTime = presentationTime
+
+        // 2026-09-10, mitigação do "estouro de fila" crônico visto no teste de campo (ver
+        // `enqueue(_:)`): se a fila já está no teto e não estamos no meio de forçar um keyframe
+        // novo (que reseta a fila de qualquer forma), não vale a pena gastar CPU compondo +
+        // codificando um frame que só ia ser descartado pelo próximo estouro — o painel
+        // (cmdType=114) puxa bem mais devagar (~300-500ms) do que a gente codifica (~50ms), e
+        // o overflow crônico forçava keyframe atrás de keyframe (20-76KB cada), piorando tanto
+        // a qualidade quanto a carga de CPU. Aqui a gente simplesmente espera o painel abrir
+        // espaço (via `nextFrame()`) antes de codificar o próximo.
+        if !forceKeyframeOnNextEncode && pendingFrames.count >= Self.maxQueuedFrames {
+            backpressureSkipCount += 1
+            if backpressureSkipCount == 1 || backpressureSkipCount % 30 == 0 {
+                FrameLogger.shared.logEvent("MirrorVideoPipeline: pulando encode por backpressure (fila cheia, painel puxando mais devagar que a gente codifica) — \(backpressureSkipCount) pulos nesta sessão")
+            }
+            return
+        }
 
         let sourceWidth = CVPixelBufferGetWidth(pixelBuffer)
         let sourceHeight = CVPixelBufferGetHeight(pixelBuffer)
