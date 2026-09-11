@@ -414,16 +414,22 @@ public final class BLEManager: NSObject, ObservableObject {
                     FrameLogger.shared.logEvent(String(format: "keepalive: MainActor demorou %.0fms pra rodar após o timer disparar", delay * 1000))
                 }
                 self.handshakeTickCount += 1
-                // tick==1 sempre manda, mesmo com hasDeliveredVideo=true — cobre o caso de
-                // reconexão BLE automática (Bug B) em que o pipeline de vídeo não é parado e
-                // continua com hasDeliveredVideo=true de antes da queda; sem essa exceção, o
-                // primeiro cmd80 pós-reconexão seria pulado, atrasando o status=2 bem na hora
-                // em que a reconexão mais precisa dele. Achado da revisão independente.
+                // tick==1 sempre manda — cobre o caso de reconexão BLE automática (Bug B)
+                // em que o pipeline de vídeo não é parado; sem essa exceção, o primeiro
+                // cmd80 pós-reconexão seria pulado, atrasando o status=2 bem na hora em
+                // que a reconexão mais precisa dele. Achado da revisão independente.
+                // 2026-09-11, análise do 20º teste (entrada 21): trocado
+                // `hasDeliveredVideo` (STICKY — `true` pra sempre após o 1º keyframe) por
+                // `isActivelyDeliveringVideo` (exige entrega de frame <5s atrás): no 20º
+                // teste a cadência ficou reduzida (6s) até em background com ZERO frames
+                // entregues — possível contribuinte pro timeout BLE (CBErrorDomain code=6)
+                // às 09:56:03. Sem vídeo fluindo de verdade não há contenção de rádio a
+                // aliviar — volta pra cadência cheia (3s) sozinho.
                 let shouldThrottle = self.handshakeTickCount > 1
-                    && MirrorVideoPipeline.shared.hasDeliveredVideo
+                    && MirrorVideoPipeline.shared.isActivelyDeliveringVideo
                     && self.handshakeTickCount % Self.handshakeSkipDivisorWhileMirroring != 0
                 if shouldThrottle {
-                    FrameLogger.shared.logEvent("keepalive: pulando cmd80 (tick \(self.handshakeTickCount)) — mirror já entregando vídeo, reduzindo cadência BLE pra aliviar contenção de rádio")
+                    FrameLogger.shared.logEvent("keepalive: pulando cmd80 (tick \(self.handshakeTickCount)) — mirror entregando vídeo ATIVAMENTE, reduzindo cadência BLE pra aliviar contenção de rádio")
                 } else if let ping = try? ECPHandshake.buildHandshakePing() {
                     self.send(ping)
                 }

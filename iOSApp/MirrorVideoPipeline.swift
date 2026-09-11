@@ -78,6 +78,26 @@ final class MirrorVideoPipeline {
     /// tinha sido pedida.
     var hasDeliveredVideo: Bool { hasDeliverableKeyframe }
 
+    /// Timestamp da última entrega REAL de frame ao painel (`nextFrame()` devolveu algo) —
+    /// base do `isActivelyDeliveringVideo` abaixo. Zerado em `start()`.
+    private var lastFrameDeliveredAt: Date?
+    /// Entrega considerada "fresca" se o painel puxou um frame há menos de 5s — o painel
+    /// saudável puxa a ~2-18 req/s, então 5s de silêncio já significa starvation real
+    /// (background sem frames sintéticos, painel travado, etc.).
+    private static let deliveryFreshnessWindow: TimeInterval = 5.0
+    /// 2026-09-11, análise do 20º teste (entrada 21): diferente de `hasDeliveredVideo`
+    /// (STICKY — `true` pra sempre depois do 1º keyframe da sessão), isto exige entrega
+    /// FRESCA. Usado pelo throttle do keepalive BLE (`BLEManager`): no 20º teste o cmd80
+    /// ficou com cadência reduzida (6s) o teste inteiro — inclusive em background com 0
+    /// frames entregues — porque o flag sticky continuava `true`; possível contribuinte
+    /// pro timeout BLE (CBErrorDomain code=6) às 09:56:03. O gate do
+    /// `NavigationManager.handleDidEnterBackground()` continua usando o sticky de
+    /// propósito (lá a semântica certa é "já entregou vídeo alguma vez nesta sessão").
+    var isActivelyDeliveringVideo: Bool {
+        guard let last = lastFrameDeliveredAt else { return false }
+        return Date().timeIntervalSince(last) < Self.deliveryFreshnessWindow
+    }
+
     /// Liga quando `feedSyntheticFrame` deve alimentar o encoder em vez do handler do
     /// ReplayKit — ver `enterSyntheticMode()`/`MapFrameSource.swift`. Não desliga a
     /// captura ReplayKit de verdade (ela já para de entregar frames sozinha em
@@ -145,6 +165,25 @@ final class MirrorVideoPipeline {
     private var lastRequestedBitRate: Int = 2_000_000
     private var foregroundObserver: NSObjectProtocol?
 
+    /// 2026-09-11, análise do 20º teste (entrada 21): no reinício pós-background, os 500ms
+    /// fixos de graça entre `stop()` e `start()` NEM SEMPRE bastam pro `stopCapture`
+    /// terminar no nível do OS — às 09:56:12 o `startCapture` falhou com "tentativa de
+    /// iniciar uma gravação durante um estado de gravação" e, sem retry, a captura ficou
+    /// MORTA em definitivo (painel só via "sem frame" até a desconexão manual). Armado em
+    /// `handleForeground()` (só nesse fluxo — falha num start "normal" continua sem retry,
+    /// como antes), consumido/re-agendado no `completionHandler` de `start()` em caso de
+    /// erro, zerado quando o start confirma OK.
+    private var foregroundRestartRetriesRemaining = 0
+    private static let foregroundRestartMaxRetries = 3
+    private static let foregroundRestartRetryDelayNs: UInt64 = 1_000_000_000 // 1s
+    /// Token de geração pros restarts AGENDADOS (o de 500ms do `handleForeground()` e os
+    /// retries de 1s acima): TODO `stop()` — mesmo redundante — incrementa isto, e o Task
+    /// agendado compara o valor capturado antes de chamar `start()`. Sem isso (apontado na
+    /// revisão independente), um restart agendado antes de um `stop()` (ex.: usuário
+    /// desconectou durante a janela de sleep) ressuscitava a captura ReplayKit sem sessão
+    /// de mirror nenhuma — indicador de gravação ligado, encoder rodando, ninguém puxando.
+    private var restartGeneration = 0
+
     private init() {
         // Observer via bloco (não selector) porque essa classe não herda de NSObject — o
         // token retornado é guardado só por disciplina (o singleton nunca é desalocado, então
@@ -175,8 +214,11 @@ final class MirrorVideoPipeline {
         let fps = targetFPS
         let bitRate = lastRequestedBitRate
         stop()
+        foregroundRestartRetriesRemaining = Self.foregroundRestartMaxRetries // ver comentário do campo
+        let generation = restartGeneration // capturado DEPOIS do stop() acima (que incrementa)
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 500_000_000)
+            guard self.restartGeneration == generation else { return } // stop() no meio-tempo
             self.start(width: width, height: height, bitRate: bitRate, fps: fps)
         }
     }
@@ -219,6 +261,7 @@ final class MirrorVideoPipeline {
         hasDeliverableKeyframe = false
         forceKeyframeOnNextEncode = true
         lastAcceptedPresentationTime = nil
+        lastFrameDeliveredAt = nil
         frameCounter = 0
         backpressureSkipCount = 0
         captureConfirmedStarted = false
@@ -245,9 +288,29 @@ final class MirrorVideoPipeline {
                     FrameLogger.shared.logEvent("MirrorVideoPipeline: startCapture falhou — \(error.localizedDescription)")
                     self.isRunning = false
                     self.captureConfirmedStarted = false
+                    // Retry só no fluxo de reinício pós-background (ver
+                    // `foregroundRestartRetriesRemaining`): a falha típica é o stopCapture
+                    // anterior ainda não ter terminado no OS ("iniciar uma gravação durante
+                    // um estado de gravação") — mais 1s costuma resolver.
+                    if self.foregroundRestartRetriesRemaining > 0 {
+                        self.foregroundRestartRetriesRemaining -= 1
+                        let attempt = Self.foregroundRestartMaxRetries - self.foregroundRestartRetriesRemaining
+                        FrameLogger.shared.logEvent("MirrorVideoPipeline: re-tentando startCapture em 1s (tentativa \(attempt)/\(Self.foregroundRestartMaxRetries) do reinício pós-background)")
+                        let width = self.targetWidth
+                        let height = self.targetHeight
+                        let fps = self.targetFPS
+                        let bitRate = self.lastRequestedBitRate
+                        let generation = self.restartGeneration
+                        Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: Self.foregroundRestartRetryDelayNs)
+                            guard self.restartGeneration == generation else { return } // stop() no meio-tempo
+                            self.start(width: width, height: height, bitRate: bitRate, fps: fps)
+                        }
+                    }
                 } else {
                     FrameLogger.shared.logEvent("MirrorVideoPipeline: startCapture OK, capturando")
                     self.captureConfirmedStarted = true
+                    self.foregroundRestartRetriesRemaining = 0
                     if !self.isRunning {
                         // `stop()` já foi chamado antes dessa confirmação chegar (ver
                         // comentário de `captureConfirmedStarted`) — a gravação só começou de
@@ -270,6 +333,11 @@ final class MirrorVideoPipeline {
 
     /// Chamado pelo `MirrorStreamListener.stop()`. Idempotente.
     func stop() {
+        // ANTES do guard de propósito: mesmo um stop() redundante (isRunning já false —
+        // ex.: o handleForeground() já tinha parado e o usuário desconectou durante a
+        // janela de sleep do restart) precisa invalidar restarts agendados. Ver
+        // `restartGeneration`.
+        restartGeneration &+= 1
         guard isRunning else { return }
         isRunning = false
         // 2026-09-10: só chama `recorder.stopCapture` se o `startCapture` já confirmou que a
@@ -301,8 +369,13 @@ final class MirrorVideoPipeline {
         hasDeliverableKeyframe = false
         forceKeyframeOnNextEncode = false
         lastAcceptedPresentationTime = nil
+        lastFrameDeliveredAt = nil
         frameCounter = 0
         usingSyntheticSource = false
+        // Apontado na revisão independente: sem zerar aqui, um retry de reinício
+        // pós-background armado ANTES deste stop() (ex.: usuário desconectou no meio)
+        // podia ressuscitar a captura ReplayKit sem sessão de mirror nenhuma.
+        foregroundRestartRetriesRemaining = 0
     }
 
     // MARK: - Fallback de mapa sintético (celular bloqueado) — ver MapFrameSource.swift e
@@ -392,6 +465,7 @@ final class MirrorVideoPipeline {
     /// resposta "sem frame" de sempre.
     func nextFrame() -> EncodedFrame? {
         guard !pendingFrames.isEmpty else { return nil }
+        lastFrameDeliveredAt = Date() // ver `isActivelyDeliveringVideo`
         return pendingFrames.removeFirst()
     }
 

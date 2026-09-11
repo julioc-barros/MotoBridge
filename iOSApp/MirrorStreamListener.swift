@@ -190,12 +190,72 @@ public final class MirrorStreamListener {
     /// Ver o guard dedicado em `handleCmdBaseHead` pro porquê de não responder a ele.
     private var pxcUnsupportedEchoCount = 0
 
-    // NOTA (2026-09-11): o heartbeat EXPERIMENTAL do Pxc (entrada (17) do changelog —
-    // reenvio do ack hello type=65537 a cada 5s) foi REVERTIDO. O 19º teste de campo
-    // validou que a causa real do ciclo QR↔vídeo era o error 60 (entrada (18)), não a
-    // falta de sinal periódico no Pxc — e o painel respondia a cada ack não solicitado
-    // com um "unsupported" (0x80000010), que era um dos gatilhos prováveis do loop de
-    // 2184 linhas visto no log. Ver entrada (20) do ESTADO_DO_PROJETO.md.
+    // HISTÓRICO do heartbeat Pxc (reenvio do ack hello a cada 5s por conexão):
+    // - Entrada (17): adicionado como experimento.
+    // - Entrada (20): REVERTIDO — o painel respondia a cada ack não solicitado com um
+    //   "unsupported" (0x80000010) e o nosso handler genérico respondia de volta → loop
+    //   de 2184 linhas no 19º teste.
+    // - Entrada (21), 20º teste (2026-09-11): REATIVADO. Com o heartbeat removido, o
+    //   painel passou a MATAR a própria stack de mirror ~8-10s depois do vídeo começar a
+    //   fluir, em 3 sessões seguidas (parou de puxar na 10920 E de mandar heartbeat na
+    //   10921, com TCP ainda aberto — imagem congelada até desconexão manual). No 19º
+    //   teste, com heartbeat ativo, o painel nunca parou de puxar (~18 req/s) mesmo em
+    //   gaps longos de captura. Conclusão: o painel exige tráfego periódico no Pxc pra
+    //   manter a sessão de mirror viva, e o heartbeat era o que fornecia isso. O loop
+    //   (motivo do revert) já não é possível: o guard de `unsupportedReplyType` em
+    //   `handleCmdBaseHead` absorve o 0x80000010 do painel sem responder.
+    private static let pxcHeartbeatInterval: TimeInterval = 5.0
+    /// Um timer por conexão Pxc que recebeu hello (o painel abre DUAS na 10922: C2P e
+    /// P2C). Cancelado em `.failed`/`.cancelled`/`stop()` via `stopPxcHeartbeat(id:)`.
+    private var pxcHeartbeatTimers: [ObjectIdentifier: DispatchSourceTimer] = [:]
+    /// Payload de cada batida = o MESMO ack de hello (type 65537 ou 131073) que a conexão
+    /// recebeu na abertura — idêntico ao comportamento validado no 19º teste.
+    private var pxcHeartbeatPayloads: [ObjectIdentifier: Data] = [:]
+
+    /// Ver comentário de `pxcHeartbeatTimers`. O log da batida é AMOSTRADO (1ª + a cada
+    /// 12 ≈ 1 linha/min por conexão) pra não inundar o ring buffer; a eventual resposta
+    /// "unsupported" do painel é absorvida em silêncio pelo guard de
+    /// `unsupportedReplyType` (log amostrado 1/100).
+    private func startPxcHeartbeat(for connection: NWConnection, channel: Channel, payload: Data) {
+        let id = ObjectIdentifier(connection)
+        pxcHeartbeatTimers[id]?.cancel()
+        pxcHeartbeatPayloads[id] = payload
+        let timer = DispatchSource.makeTimerSource(queue: Self.networkQueue)
+        timer.schedule(deadline: .now() + Self.pxcHeartbeatInterval, repeating: Self.pxcHeartbeatInterval)
+        timer.setEventHandler { [weak self, weak connection] in
+            Task { @MainActor in
+                guard let self, let connection else { return }
+                let id = ObjectIdentifier(connection)
+                // Conexão já saiu do registro (caiu/encerrou): os mesmos caminhos cancelam
+                // o timer, mas essa guarda cobre a janela entre os dois eventos.
+                guard self.connections[id] != nil, let data = self.pxcHeartbeatPayloads[id] else { return }
+                self.pxcHeartbeatBeatCount += 1
+                let beat = self.pxcHeartbeatBeatCount
+                let shouldLog = beat == 1 || beat % 12 == 0
+                connection.send(content: data, completion: .contentProcessed { error in
+                    Task { @MainActor in
+                        if let error {
+                            FrameLogger.shared.logEvent("MirrorStream[\(channel.label):\(channel.port)]: erro ao mandar heartbeat Pxc — \(error.localizedDescription)")
+                        } else if shouldLog {
+                            FrameLogger.shared.logEvent("MirrorStream[\(channel.label):\(channel.port)]: TX heartbeat Pxc (reenvio do ack hello, batida nº \(beat), log amostrado 1/12)")
+                        }
+                    }
+                })
+            }
+        }
+        timer.resume()
+        pxcHeartbeatTimers[id] = timer
+    }
+
+    /// Contador GLOBAL de batidas (todas as conexões Pxc) — só pra amostrar o log.
+    /// Zerado em `stop()`.
+    private var pxcHeartbeatBeatCount = 0
+
+    private func stopPxcHeartbeat(id: ObjectIdentifier) {
+        pxcHeartbeatTimers[id]?.cancel()
+        pxcHeartbeatTimers.removeValue(forKey: id)
+        pxcHeartbeatPayloads.removeValue(forKey: id)
+    }
 
     /// 2026-09-11 — reconexão limpa sem refazer o handshake inteiro. O device info do
     /// painel anuncia `supportMirrorReconnect:true` (MotoBridge_ECP_Handoff.md seção 8):
@@ -254,6 +314,10 @@ public final class MirrorStreamListener {
         connectionPorts.removeAll()
         recvBuffers.removeAll()
         pxcUnsupportedEchoCount = 0
+        for (_, timer) in pxcHeartbeatTimers { timer.cancel() }
+        pxcHeartbeatTimers.removeAll()
+        pxcHeartbeatPayloads.removeAll()
+        pxcHeartbeatBeatCount = 0
         reconnectGraceTimer?.cancel()
         reconnectGraceTimer = nil
         FrameLogger.shared.logEvent("MirrorStreamListener: portas fechadas")
@@ -326,12 +390,14 @@ public final class MirrorStreamListener {
                     self?.connections.removeValue(forKey: id)
                     self?.connectionPorts.removeValue(forKey: id)
                     self?.recvBuffers.removeValue(forKey: id)
+                    self?.stopPxcHeartbeat(id: id)
                     self?.handleConnectionLost(channel: channel)
                 case .cancelled:
                     FrameLogger.shared.logEvent("MirrorStream[\(channel.label):\(channel.port)]: conexão encerrada")
                     self?.connections.removeValue(forKey: id)
                     self?.connectionPorts.removeValue(forKey: id)
                     self?.recvBuffers.removeValue(forKey: id)
+                    self?.stopPxcHeartbeat(id: id)
                 default:
                     break
                 }
@@ -529,6 +595,9 @@ public final class MirrorStreamListener {
             let ackData = CmdBaseHead.build(type: newType, body: Data(), reserved: header.reserved)
             let label = header.type == Self.pxcHelloType ? "hello Pxc" : "hello P2C"
             send(ackData, on: connection, channel: channel, note: "ack \(label) (type=\(newType))")
+            // Entrada (21): mantém a sessão de mirror viva no painel — ver HISTÓRICO em
+            // `pxcHeartbeatInterval`.
+            startPxcHeartbeat(for: connection, channel: channel, payload: ackData)
 
         case Self.clientInfoType:
             let replyBody = Self.buildClientInfoReplyBody()
