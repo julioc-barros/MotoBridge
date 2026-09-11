@@ -95,6 +95,38 @@ public final class NavigationManager: NSObject, ObservableObject {
     private static let offRouteStreakNeeded = 3
     private static let rerouteDebounceSeconds: TimeInterval = 20
 
+    // MARK: - Trânsito em tempo real + rota alternativa (entrada 27, pedido do 25º teste:
+    // "adicionar itens online como tráfego e tempo estimado com trânsito... um caminho
+    // secundário (Em teste, mais rápido que o atual)... ativar por alguma configuração")
+
+    /// Toggle de configuração (persistido). Ligado: (a) a cada `trafficCheckInterval` o
+    /// MKDirections é consultado de novo (o `expectedTravelTime` dele JÁ considera
+    /// trânsito em tempo real) e o ETA mostrado no painel é corrigido; (b) se uma rota
+    /// ALTERNATIVA economizar ≥ `minSavingsToSwitchSeconds`, trocamos pra ela
+    /// automaticamente (na moto com o celular bloqueado não há como "aceitar sugestão").
+    /// 100% ONLINE — sem rede, a checagem falha em silêncio e nada muda.
+    @Published public var trafficRoutingEnabled: Bool = {
+        let d = UserDefaults.standard
+        return d.object(forKey: "trafficRoutingEnabled") == nil ? true : d.bool(forKey: "trafficRoutingEnabled")
+    }() {
+        didSet {
+            UserDefaults.standard.set(trafficRoutingEnabled, forKey: "trafficRoutingEnabled")
+            if !trafficRoutingEnabled { trafficETAFactor = 1.0 } // desligou = ETA volta ao estático
+            FrameLogger.shared.logEvent("Config: trânsito/rota alternativa \(trafficRoutingEnabled ? "LIGADO" : "DESLIGADO")")
+        }
+    }
+    /// Timer da checagem periódica — criado em `beginTracking()`, morto no stop/chegada.
+    private var trafficCheckTimer: Timer?
+    /// Fator de correção do ETA por trânsito: (ETA com trânsito da última checagem) ÷
+    /// (ETA estático que calculamos no mesmo instante). O `tick()` de 3s multiplica o ETA
+    /// estático por isso — o valor decai naturalmente junto com a distância restante e é
+    /// re-medido a cada checagem. 1.0 = sem correção.
+    private var trafficETAFactor: Double = 1.0
+    private static let trafficCheckInterval: TimeInterval = 300 // 5 min — não martela a API
+    private static let minSavingsToSwitchSeconds: TimeInterval = 120 // troca só se ganhar ≥2 min
+    /// Checagem em voo (mesmo papel do `isRerouting` — e os dois caminhos se excluem).
+    private var isTrafficChecking = false
+
     public init(bleManager: BLEManager) {
         self.bleManager = bleManager
         super.init()
@@ -283,6 +315,10 @@ public final class NavigationManager: NSObject, ObservableObject {
     public func stopNavigation() {
         updateTimer?.invalidate()
         updateTimer = nil
+        trafficCheckTimer?.invalidate()
+        trafficCheckTimer = nil
+        trafficETAFactor = 1.0
+        isTrafficChecking = false
         locationManager.stopUpdatingLocation()
         if let frame = try? ECPNavigation.buildEndNavigationFrame() {
             bleManager?.send(frame)
@@ -324,6 +360,13 @@ public final class NavigationManager: NSObject, ObservableObject {
         updateTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.tick() }
         }
+        // Trânsito (entrada 27): checagem periódica de ETA/rota alternativa. O timer roda
+        // sempre que navegando; o guard do toggle fica DENTRO do trafficCheck() — assim
+        // ligar o toggle no meio da navegação passa a valer na próxima checagem.
+        trafficCheckTimer?.invalidate()
+        trafficCheckTimer = Timer.scheduledTimer(withTimeInterval: Self.trafficCheckInterval, repeats: true) { [weak self] _ in
+            Task { @MainActor in await self?.trafficCheck() }
+        }
     }
 
     private func tick() {
@@ -361,6 +404,10 @@ public final class NavigationManager: NSObject, ObservableObject {
         state = .arrived
         updateTimer?.invalidate()
         updateTimer = nil
+        trafficCheckTimer?.invalidate()
+        trafficCheckTimer = nil
+        trafficETAFactor = 1.0
+        isTrafficChecking = false
         locationManager.stopUpdatingLocation()
         if let frame = try? ECPNavigation.buildEndNavigationFrame() {
             bleManager?.send(frame)
@@ -465,20 +512,85 @@ public final class NavigationManager: NSObject, ObservableObject {
                 FrameLogger.shared.logEvent("NavigationManager: recálculo não achou rota nova — mantendo a atual")
                 return
             }
-            route = newRoute
-            steps = newRoute.steps.filter { !$0.instructions.isEmpty || $0 === newRoute.steps.last }
-            currentStepIndex = 0
-            cacheRouteCoords(newRoute)
-            offRouteStreak = 0
-            MapSnapshotCache.shared.routeDidChange(newRoute)
-            FrameLogger.shared.logEvent(String(format: "NavigationManager: rota RECALCULADA — %.1f km, ~%.0f min", newRoute.distance / 1000, newRoute.expectedTravelTime / 60))
-            sendCurrentNavInfo(distanceRemaining: newRoute.distance,
-                                timeRemaining: newRoute.expectedTravelTime,
-                                speedKmh: max(0, (location.speed >= 0 ? location.speed : 0) * 3.6))
+            adoptRoute(newRoute, from: location, logPrefix: "rota RECALCULADA")
         } catch {
             // Sem rede (5G caído, visto no 25º teste) ou erro do serviço: loga e segue com
             // a rota velha — o debounce tenta de novo em ~20s se continuar fora dela.
             FrameLogger.shared.logEvent("NavigationManager: recálculo FALHOU (\(error.localizedDescription)) — mantendo rota atual, nova tentativa se seguir fora dela")
+        }
+    }
+
+    /// Troca a rota ativa em voo (usado pelo recálculo por desvio E pela troca por
+    /// trânsito). A rota nova SEMPRE parte da posição atual (o request é montado assim),
+    /// então `currentStepIndex = 0` está correto — o 1º step da rota nova é "daqui".
+    private func adoptRoute(_ newRoute: MKRoute, from location: CLLocation, logPrefix: String) {
+        route = newRoute
+        steps = newRoute.steps.filter { !$0.instructions.isEmpty || $0 === newRoute.steps.last }
+        currentStepIndex = 0
+        cacheRouteCoords(newRoute)
+        offRouteStreak = 0
+        // Rota nova = medição de trânsito velha não vale mais (era da rota anterior).
+        trafficETAFactor = 1.0
+        MapSnapshotCache.shared.routeDidChange(newRoute)
+        FrameLogger.shared.logEvent(String(format: "NavigationManager: %@ — %.1f km, ~%.0f min", logPrefix, newRoute.distance / 1000, newRoute.expectedTravelTime / 60))
+        sendCurrentNavInfo(distanceRemaining: newRoute.distance,
+                            timeRemaining: newRoute.expectedTravelTime,
+                            speedKmh: max(0, (location.speed >= 0 ? location.speed : 0) * 3.6))
+    }
+
+    // MARK: - Trânsito em tempo real + rota alternativa (entrada 27)
+
+    /// Chamado pelo timer de 5 min enquanto navega. Pede rotas de novo (com alternativas)
+    /// da posição atual pro mesmo destino — o `expectedTravelTime` do MKDirections JÁ é
+    /// com trânsito. Dois efeitos: corrige o ETA do painel (`trafficETAFactor`) e, se uma
+    /// alternativa economizar ≥2 min, troca pra ela ("em teste, mais rápida" do Carbit).
+    private func trafficCheck() async {
+        guard trafficRoutingEnabled, state == .navigating, !isRerouting, !isTrafficChecking,
+              let destination = destinationItem, let location = lastLocation, let currentRoute = route else { return }
+        isTrafficChecking = true
+        defer { isTrafficChecking = false }
+
+        let request = MKDirections.Request()
+        request.source = MKMapItem(placemark: MKPlacemark(coordinate: location.coordinate))
+        request.destination = destination
+        request.transportType = .automobile
+        request.requestsAlternateRoutes = true
+
+        do {
+            let response = try await MKDirections(request: request).calculate()
+            guard state == .navigating, destinationItem === destination, route === currentRoute else { return }
+            let candidates = response.routes
+            guard !candidates.isEmpty else { return }
+
+            // "Equivalente ao atual" = candidato com distância mais perto da nossa
+            // distância RESTANTE (todos partem da posição atual) — o ETA dele é o nosso
+            // ETA com trânsito. Comparação alternativa-vs-atual dentro da MESMA resposta,
+            // então maçãs com maçãs.
+            let remainDis = remainingRouteDistance(from: location, route: currentRoute)
+            let sameish = candidates.min { abs($0.distance - remainDis) < abs($1.distance - remainDis) } ?? candidates[0]
+            let fastest = candidates.min { $0.expectedTravelTime < $1.expectedTravelTime } ?? candidates[0]
+
+            // (a) corrige o ETA: fator = com-trânsito ÷ estático, teto 0.5–2.0 (proteção
+            // contra o "sameish" ser um caminho bem diferente do nosso). ESTÁTICO puro —
+            // NÃO usar remainingRouteTime() aqui: ela já multiplica pelo fator anterior e
+            // isso comporia o fator sobre si mesmo a cada checagem (feedback).
+            let staticETA = currentRoute.distance > 0
+                ? currentRoute.expectedTravelTime * min(1, max(0, remainDis / currentRoute.distance))
+                : 0
+            if staticETA > 60 { // perto da chegada a razão vira ruído
+                trafficETAFactor = min(2.0, max(0.5, sameish.expectedTravelTime / staticETA))
+                FrameLogger.shared.logEvent(String(format: "TRÂNSITO: ETA com trânsito ~%.0f min (estático ~%.0f min, fator %.2f) — %d rota(s) na resposta", sameish.expectedTravelTime / 60, staticETA / 60, trafficETAFactor, candidates.count))
+            }
+
+            // (b) rota alternativa: só troca se NÃO for o mesmo caminho e o ganho for real.
+            let savings = sameish.expectedTravelTime - fastest.expectedTravelTime
+            if fastest !== sameish, savings >= Self.minSavingsToSwitchSeconds {
+                adoptRoute(fastest, from: location,
+                           logPrefix: String(format: "TRÂNSITO: rota ALTERNATIVA %.0f min mais rápida — trocando", savings / 60))
+            }
+        } catch {
+            // Sem rede: silêncio (o log de 5 em 5 min encheria o saco) — próxima checagem tenta de novo.
+            FrameLogger.shared.logEvent("TRÂNSITO: checagem falhou (\(error.localizedDescription)) — mantendo rota/ETA atuais")
         }
     }
 
@@ -509,7 +621,9 @@ public final class NavigationManager: NSObject, ObservableObject {
     private func remainingRouteTime(route: MKRoute, remainDis: CLLocationDistance) -> TimeInterval {
         guard route.distance > 0 else { return 0 }
         let ratio = min(1, max(0, remainDis / route.distance))
-        return route.expectedTravelTime * ratio
+        // `trafficETAFactor` = correção por trânsito da última checagem (entrada 27);
+        // 1.0 quando o toggle está off ou ainda não houve checagem nesta rota.
+        return route.expectedTravelTime * ratio * trafficETAFactor
     }
 
     private func polylineLength(_ polyline: MKPolyline) -> CLLocationDistance {

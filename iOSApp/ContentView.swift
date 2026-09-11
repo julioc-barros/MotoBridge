@@ -232,6 +232,17 @@ private struct NavigationTab: View {
                 }
             }
 
+            // Entrada 27 (pedido do 25º teste): trânsito/rota alternativa atrás de config.
+            Toggle(isOn: $navigation.trafficRoutingEnabled) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Trânsito em tempo real")
+                    Text("ETA com trânsito + troca automática se houver rota ≥2 min mais rápida (checa a cada 5 min, precisa de internet)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal)
+
             if ble.state != .connected {
                 Text("Conecte no painel primeiro pra mandar a navegação por BLE.")
                     .font(.footnote)

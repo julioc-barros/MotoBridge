@@ -65,7 +65,8 @@ struct PanelView: View {
 
             PanelMapView(
                 route: navigation.route,
-                location: navigation.lastLocation
+                location: navigation.lastLocation,
+                showsTraffic: navigation.trafficRoutingEnabled
             )
         }
         .background(Color.black)
@@ -184,6 +185,11 @@ struct PanelView: View {
 private struct PanelMapView: UIViewRepresentable {
     let route: MKRoute?
     let location: CLLocation?
+    /// Entrada 27: camada de trânsito colorida (verde/amarelo/vermelho) do MapKit —
+    /// `MKMapView.showsTraffic` (iOS 9+), online. Só no mapa de FOREGROUND: os tiles do
+    /// modo bloqueado (MKMapSnapshotter) não suportam trânsito de forma confiável e a
+    /// cor congelaria no cache de qualquer jeito.
+    let showsTraffic: Bool
 
     func makeUIView(context: Context) -> MKMapView {
         let map = MKMapView()
@@ -198,6 +204,9 @@ private struct PanelMapView: UIViewRepresentable {
     }
 
     func updateUIView(_ map: MKMapView, context: Context) {
+        if map.showsTraffic != showsTraffic {
+            map.showsTraffic = showsTraffic
+        }
         // Rota (re)desenhada só quando muda de fato — comparar por identidade basta
         // (o NavigationManager troca o objeto MKRoute inteiro a cada rota nova).
         if context.coordinator.renderedRoute !== route {
