@@ -67,6 +67,8 @@ final class MapFrameSource {
     // quanto custa?").
     private var lastSkipReason: String?
     private var framesFed = 0
+    /// Modo de composição do mapa ("snapshot real" vs "vetorial") — logado só na mudança.
+    private var lastMapMode: String?
 
     private func logSkip(_ reason: String) {
         guard reason != lastSkipReason else { return }
@@ -107,6 +109,7 @@ final class MapFrameSource {
         FrameLogger.shared.logEvent("MapFrameSource: parado (\(framesFed) frames sintéticos entregues nesta ativação)")
         framesFed = 0
         lastSkipReason = nil
+        lastMapMode = nil
     }
 
     private func scheduleNext() {
@@ -141,16 +144,8 @@ final class MapFrameSource {
         }
         lastSkipReason = nil
 
-        if let heading = navigation.currentHeading, heading >= 0 {
-            if hasHeadingFix {
-                lastHeading = Self.smoothedHeading(from: lastHeading, to: heading)
-            } else {
-                lastHeading = heading
-                hasHeadingFix = true
-            }
-        }
-
-        // Cache da rota por identidade (ver comentário de `cachedRoute`).
+        // Cache da rota por identidade (ver comentário de `cachedRoute`). ANTES do rumo:
+        // o rumo agora é derivado da geometria da rota (abaixo) e precisa dos coords.
         if let route = navigation.route, route !== cachedRoute {
             let polyline = route.polyline
             var coords = [CLLocationCoordinate2D](
@@ -165,12 +160,38 @@ final class MapFrameSource {
             cachedCoords = []
         }
 
+        // Entrada (25) — rumo pela GEOMETRIA DA ROTA, não pelo course do GPS: no 24º teste
+        // o mapa "ficava girando o tempo inteiro" — o course ruidoso girava o mundo a cada
+        // leitura mesmo suavizado. A direção do trecho da rota onde o usuário está é
+        // estável por natureza (só muda em curva de verdade). GPS course fica de fallback
+        // pra quando estiver fora da rota (>80m).
+        let headingTarget = Self.routeHeading(near: coordinate, coords: cachedCoords)
+            ?? navigation.currentHeading
+        if let headingTarget {
+            if hasHeadingFix {
+                lastHeading = Self.smoothedHeading(from: lastHeading, to: headingTarget)
+            } else {
+                lastHeading = headingTarget
+                hasHeadingFix = true
+            }
+        }
+
+        // Entrada (25) — tiles de mapa REAL pré-baixados em foreground (MapSnapshotCache);
+        // sem tile em cache, o desenho vetorial continua de fallback.
+        let mapTiles = MapSnapshotCache.shared.bestTiles(for: coordinate)
+        let mapMode = mapTiles.isEmpty ? "vetorial (sem tile em cache)" : "snapshot real (\(mapTiles.count) tile(s))"
+        if mapMode != lastMapMode {
+            lastMapMode = mapMode
+            FrameLogger.shared.logEvent("MapFrameSource: compondo mapa \(mapMode)")
+        }
+
         let started = Date()
         let image = Self.composeFrame(
             size: CGSize(width: CGFloat(width), height: CGFloat(height)),
             center: coordinate,
             heading: lastHeading,
             routeCoords: cachedCoords,
+            tiles: mapTiles,
             info: navigation.lastSentInfo
         )
         MirrorVideoPipeline.shared.feedSyntheticFrame(image)
@@ -185,6 +206,85 @@ final class MapFrameSource {
     /// de 90° converge em ~4 frames (90→49→27→15→8) e o ruído de GPS de ±15° vira ±7° —
     /// o mapa gira macio em vez de sacudir a cada leitura.
     private static let headingSmoothingFactor: CLLocationDirection = 0.45
+
+    /// Distância máxima da rota pra confiar no rumo derivado dela; além disso o usuário
+    /// está fora da rota e o course do GPS (fallback) descreve melhor o movimento real.
+    private static let offRouteThresholdMeters: Double = 80
+    /// Quanto olhar À FRENTE na rota pra tirar o rumo — média de ~40m estabiliza
+    /// micro-zigue-zagues da polyline sem atrasar curvas de verdade.
+    private static let headingLookAheadMeters: Double = 40
+
+    /// Rumo pelo trecho da rota mais próximo da posição (a cura do "girando o tempo
+    /// inteiro" do 24º teste): acha o ponto mais próximo POR SEGMENTO (não por vértice —
+    /// apontado na revisão: numa reta longa de rodovia os vértices podem estar a centenas
+    /// de metros e o teste por vértice cuspiria "fora da rota" justamente nas retas),
+    /// anda ~40m à frente e devolve o bearing. `nil` se sem rota ou fora dela (>80m) —
+    /// caller usa o course do GPS.
+    private static func routeHeading(
+        near coordinate: CLLocationCoordinate2D,
+        coords: [CLLocationCoordinate2D]
+    ) -> CLLocationDirection? {
+        guard coords.count >= 2 else { return nil }
+        let mLat = 111_132.0
+        let mLon = 111_320.0 * cos(coordinate.latitude * .pi / 180)
+        // Tudo em metros (leste, norte) relativos à posição atual — a posição é a origem.
+        func local(_ c: CLLocationCoordinate2D) -> (e: Double, n: Double) {
+            ((c.longitude - coordinate.longitude) * mLon,
+             (c.latitude - coordinate.latitude) * mLat)
+        }
+
+        // Segmento mais próximo (projeção do ponto no segmento, t limitado a [0,1]).
+        var bestSeg = -1
+        var bestT = 0.0
+        var bestD2 = Double.greatestFiniteMagnitude
+        var a = local(coords[0])
+        for i in 0..<(coords.count - 1) {
+            let b = local(coords[i + 1])
+            let vx = b.e - a.e
+            let vy = b.n - a.n
+            let len2 = vx * vx + vy * vy
+            let t = len2 > 0 ? max(0, min(1, -(a.e * vx + a.n * vy) / len2)) : 0
+            let cx = a.e + t * vx
+            let cy = a.n + t * vy
+            let d2 = cx * cx + cy * cy
+            if d2 < bestD2 {
+                bestD2 = d2
+                bestSeg = i
+                bestT = t
+            }
+            a = b
+        }
+        guard bestSeg >= 0, bestD2 <= offRouteThresholdMeters * offRouteThresholdMeters else { return nil }
+
+        // Do ponto projetado, caminha ~40m à frente pela polyline.
+        let segA = local(coords[bestSeg])
+        let segB = local(coords[bestSeg + 1])
+        let fromE = segA.e + bestT * (segB.e - segA.e)
+        let fromN = segA.n + bestT * (segB.n - segA.n)
+        var curE = segB.e
+        var curN = segB.n
+        var accumulated = ((curE - fromE) * (curE - fromE) + (curN - fromN) * (curN - fromN)).squareRoot()
+        var i = bestSeg + 1
+        while accumulated < headingLookAheadMeters, i + 1 < coords.count {
+            let next = local(coords[i + 1])
+            accumulated += ((next.e - curE) * (next.e - curE) + (next.n - curN) * (next.n - curN)).squareRoot()
+            curE = next.e
+            curN = next.n
+            i += 1
+        }
+
+        var east = curE - fromE
+        var north = curN - fromN
+        if east == 0, north == 0 {
+            // Projetado exatamente no fim da rota (chegando): usa a direção do segmento.
+            east = segB.e - segA.e
+            north = segB.n - segA.n
+            guard east != 0 || north != 0 else { return nil }
+        }
+        var bearing = atan2(east, north) * 180 / .pi
+        if bearing < 0 { bearing += 360 }
+        return bearing
+    }
 
     /// Interpola do rumo atual pro alvo pelo CAMINHO ANGULAR MAIS CURTO (wrap em ±180°:
     /// 350°→10° gira +20°, não −340°). Resultado normalizado pra [0, 360).
@@ -218,6 +318,7 @@ final class MapFrameSource {
         center: CLLocationCoordinate2D,
         heading: CLLocationDirection,
         routeCoords: [CLLocationCoordinate2D],
+        tiles: [MapSnapshotCache.Tile],
         info: ECPNavigation.NaviInfo?
     ) -> UIImage {
         let format = UIGraphicsImageRendererFormat()
@@ -233,7 +334,7 @@ final class MapFrameSource {
             UIColor(white: 0.12, alpha: 1).setFill()
             cg.fill(mapRect)
 
-            drawMap(cg, mapRect: mapRect, center: center, heading: heading, routeCoords: routeCoords)
+            drawMap(cg, mapRect: mapRect, center: center, heading: heading, routeCoords: routeCoords, tiles: tiles)
             drawSidebar(size: size, info: info)
 
             // Selo do modo (mesma função da versão antiga: deixar claro no painel que é o
@@ -256,7 +357,8 @@ final class MapFrameSource {
         mapRect: CGRect,
         center: CLLocationCoordinate2D,
         heading: CLLocationDirection,
-        routeCoords: [CLLocationCoordinate2D]
+        routeCoords: [CLLocationCoordinate2D],
+        tiles: [MapSnapshotCache.Tile]
     ) {
         cg.saveGState()
         cg.clip(to: mapRect)
@@ -272,6 +374,35 @@ final class MapFrameSource {
         let h = CGFloat(heading * .pi / 180)
         let sinH = sin(h)
         let cosH = cos(h)
+
+        // Entrada (25): fundo de mapa REAL — tiles norte-pra-cima do MapSnapshotCache,
+        // rotacionados pra course-up em CPU. A rotação do CGContext por -h reproduz a
+        // MESMA transformação da `project()` abaixo (verificado: com α=-h a matriz do
+        // CGAffineTransform vira x'=E·cosH−N·sinH, y'=−(N·cosH+E·sinH)), então o tile e a
+        // polyline caem alinhados. Desenho do mais distante pro mais próximo (o mais
+        // próximo por cima cobre a emenda entre tiles).
+        for tile in tiles {
+            let eastOffset = CGFloat(center.longitude - tile.center.longitude) * metersPerDegLon
+            let northOffset = CGFloat(center.latitude - tile.center.latitude) * metersPerDegLat
+            // Posição do usuário DENTRO do tile, em points da imagem (y de imagem cresce
+            // pra baixo ⇒ norte diminui y).
+            let positionInTile = CGPoint(
+                x: tile.centerPoint.x + eastOffset / tile.metersPerPoint,
+                y: tile.centerPoint.y - northOffset / tile.metersPerPoint
+            )
+            let s = scale * tile.metersPerPoint // points de tela por point de tile
+            cg.saveGState()
+            cg.translateBy(x: origin.x, y: origin.y)
+            cg.rotate(by: -h)
+            cg.scaleBy(x: s, y: s)
+            tile.image.draw(in: CGRect(
+                x: -positionInTile.x,
+                y: -positionInTile.y,
+                width: tile.sizePoints.width,
+                height: tile.sizePoints.height
+            ))
+            cg.restoreGState()
+        }
 
         /// leste/norte (m) relativos ao centro → ponto de tela (rotação course-up:
         /// x' = E·cos(h) − N·sin(h); y' = −(N·cos(h) + E·sin(h)); +y de tela é pra baixo).

@@ -193,6 +193,9 @@ public final class NavigationManager: NSObject, ObservableObject {
             steps = firstRoute.steps.filter { !$0.instructions.isEmpty || $0 === firstRoute.steps.last }
             currentStepIndex = 0
             state = .navigating
+            // Entrada (25): começa a baixar os tiles de mapa real da rota (em foreground)
+            // pro modo bloqueado compor um mapa de verdade — ver MapSnapshotCache.swift.
+            MapSnapshotCache.shared.routeDidChange(firstRoute)
             // EXPERIMENTAL (ver ESTADO_DO_PROJETO.md 7.9 e comentário em ECPNavigation.buildGuideFrame):
             // tentativa de "abrir" a tela de guia no painel antes de mandar o feed de cmd 20 —
             // no teste de 2026-09-09 o cmd 20 sozinho não tirou o painel da tela de QR.
@@ -223,6 +226,7 @@ public final class NavigationManager: NSObject, ObservableObject {
         currentStepIndex = 0
         destinationName = nil
         state = .idle
+        MapSnapshotCache.shared.routeDidChange(nil)
     }
 
     // MARK: - Tracking
@@ -290,6 +294,8 @@ public final class NavigationManager: NSObject, ObservableObject {
         if let guideFrame = try? ECPNavigation.buildGuideFrame(active: false) {
             bleManager?.send(guideFrame)
         }
+        // Libera os tiles de mapa real — chegou, não precisa mais deles na memória.
+        MapSnapshotCache.shared.routeDidChange(nil)
     }
 
     // MARK: - Geometria da rota (aproximações — MapKit não dá distância residual pronta)
@@ -378,6 +384,10 @@ extension NavigationManager: CLLocationManagerDelegate {
         guard let last = locations.last else { return }
         Task { @MainActor in
             self.lastLocation = last
+            // Desliza a janela de tiles de mapa real (no-op em background/sem rota).
+            if self.state == .navigating {
+                MapSnapshotCache.shared.locationDidUpdate(last.coordinate)
+            }
         }
     }
 
