@@ -162,6 +162,23 @@ public final class BLEManager: NSObject, ObservableObject {
     private var lastMirrorReconnectAttempt: Date?
     private static let mirrorReconnectMinInterval: TimeInterval = 5.0
 
+    /// Conta os disparos do timer de handshake (a cada 3s) — usado só pra decidir quando
+    /// PULAR o envio do cmd 80 (ver `handshakeSkipDivisorWhileMirroring`), não pra nada
+    /// além disso.
+    private var handshakeTickCount = 0
+    /// 2026-09-10: hipótese nova pro padrão de quedas em rajada (~15s) visto no log do
+    /// teste de campo de hoje — contenção de rádio no iPhone entre BLE (handshake a cada
+    /// 3s) e o hotspot WiFi carregando vídeo H264 real, os dois no mesmo chip/antena
+    /// 2.4GHz. Enquanto o mirror já está entregando vídeo de verdade
+    /// (`MirrorVideoPipeline.hasDeliveredVideo`), pula um tick de cada
+    /// `handshakeSkipDivisorWhileMirroring`, reduzindo o cmd 80 de a cada 3s pra a cada 6s
+    /// (valor=2) nesse período — tenta sobrar mais rádio pro WiFi sem parar de mandar o
+    /// keepalive de vez (não sabemos se o painel exige cmd 80 numa cadência mínima pra não
+    /// cair a conexão BLE por conta própria — reduzir pela metade em vez de zerar é a
+    /// escolha conservadora). EXPERIMENTAL, não validado em campo ainda — se o BLE cair
+    /// sozinho mais depois disso, é o primeiro suspeito a reverter.
+    private static let handshakeSkipDivisorWhileMirroring = 2
+
     public init(phoneID: String) {
         self.phoneID = phoneID
         super.init()
@@ -271,6 +288,7 @@ public final class BLEManager: NSObject, ObservableObject {
         didAttemptPanelWifiJoin = false
         lastKnownPanelIP = nil
         lastMirrorReconnectAttempt = nil
+        handshakeTickCount = 0
         mirrorBridge.disconnect()
         MirrorStreamListener.shared.stop()
         if let peripheral = panelPeripheral {
@@ -395,7 +413,18 @@ public final class BLEManager: NSObject, ObservableObject {
                 if delay > 0.15 {
                     FrameLogger.shared.logEvent(String(format: "keepalive: MainActor demorou %.0fms pra rodar após o timer disparar", delay * 1000))
                 }
-                if let ping = try? ECPHandshake.buildHandshakePing() {
+                self.handshakeTickCount += 1
+                // tick==1 sempre manda, mesmo com hasDeliveredVideo=true — cobre o caso de
+                // reconexão BLE automática (Bug B) em que o pipeline de vídeo não é parado e
+                // continua com hasDeliveredVideo=true de antes da queda; sem essa exceção, o
+                // primeiro cmd80 pós-reconexão seria pulado, atrasando o status=2 bem na hora
+                // em que a reconexão mais precisa dele. Achado da revisão independente.
+                let shouldThrottle = self.handshakeTickCount > 1
+                    && MirrorVideoPipeline.shared.hasDeliveredVideo
+                    && self.handshakeTickCount % Self.handshakeSkipDivisorWhileMirroring != 0
+                if shouldThrottle {
+                    FrameLogger.shared.logEvent("keepalive: pulando cmd80 (tick \(self.handshakeTickCount)) — mirror já entregando vídeo, reduzindo cadência BLE pra aliviar contenção de rádio")
+                } else if let ping = try? ECPHandshake.buildHandshakePing() {
                     self.send(ping)
                 }
             }
