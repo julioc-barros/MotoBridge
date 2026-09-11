@@ -80,6 +80,13 @@ public final class BLEManager: NSObject, ObservableObject {
     /// Evita mandar cmd 82 de novo a cada ping de keepalive depois que a ponte já foi
     /// oferecida uma vez nesta sessão de conexão.
     private var didOfferWifiBridge = false
+    /// Experimento de telemetria (entrada 30): manda cmd 49 (VAN_HANDSHAKE, payload
+    /// vazio) UMA vez por conexão, logo após o handshake fechar (status 2). Hipótese:
+    /// o painel só começa a empurrar cmd 50/51 (telemetria) depois desse handshake de
+    /// dados do veículo — em NENHUMA captura real jamais apareceu um cmd 50, e esse é
+    /// o único gatilho documentado no app oficial que nunca tentamos. Se o painel
+    /// responder, os frames aparecem no log (RX 50/51/52) e na aba Telemetria.
+    private var didSendVanHandshake = false
     /// Evita chamar `NEHotspotConfigurationManager.apply` de novo a cada cmd80 com
     /// status=1 (o painel manda esse status repetidamente enquanto espera o celular
     /// entrar no AP dele) — uma tentativa por sessão de conexão.
@@ -326,6 +333,7 @@ public final class BLEManager: NSObject, ObservableObject {
         handshakeTimerSource?.cancel()
         handshakeTimerSource = nil
         didOfferWifiBridge = false
+        didSendVanHandshake = false
         didAttemptPanelWifiJoin = false
         lastKnownPanelIP = nil
         lastMirrorReconnectAttempt = nil
@@ -433,6 +441,7 @@ public final class BLEManager: NSObject, ObservableObject {
         MirrorStreamListener.shared.stop()
         mirrorBridge.disconnect()
         didOfferWifiBridge = false
+        didSendVanHandshake = false
         didAttemptPanelWifiJoin = false
         lastKnownPanelIP = nil
         lastMirrorReconnectAttempt = nil
@@ -465,6 +474,20 @@ public final class BLEManager: NSObject, ObservableObject {
         let info = ECPWifiBridge.APInfo(auth: "WPA2", ssid: config.ssid, pwd: config.password, ip: nil)
         if let apInfoFrame = try? ECPWifiBridge.buildAPInfo(info) {
             send(apInfoFrame)
+        }
+    }
+
+    /// Experimento de telemetria (entrada 30) — ver comentário de `didSendVanHandshake`.
+    /// Payload vazio porque o serializador exato do cmd 49 não foi recuperado da
+    /// decompilação; se o painel exigir payload, a resposta (ou o silêncio) no log já
+    /// é informação nova. Roda depois de `offerWifiBridgeIfNeeded` pra não atrasar a
+    /// ponte de vídeo, que é o caminho crítico.
+    private func sendVanHandshakeIfNeeded() {
+        guard !didSendVanHandshake else { return }
+        didSendVanHandshake = true
+        if let frame = try? ECPFrame.build(command: ECPCommand.vanHandshake, payload: []) {
+            FrameLogger.shared.logEvent("TELEMETRIA: enviando cmd 49 (VAN_HANDSHAKE, payload vazio) — experimento pra destravar push de cmd 50/51")
+            send(frame)
         }
     }
 
@@ -726,6 +749,15 @@ extension BLEManager: CBPeripheralDelegate {
             for frame in frames {
                 FrameLogger.shared.log(direction: .rx, command: frame.command, payload: frame.payload)
                 incomingFrames.send(frame)
+                // Experimento de telemetria (entrada 30): qualquer cmd 50/51/52 recebido
+                // é um MARCO — nunca apareceu em nenhuma captura. Linha destacada com o
+                // hex cru pra facilitar decifrar o layout depois (o parser TLV é palpite).
+                if frame.command == ECPCommand.vanRealtime
+                    || frame.command == ECPCommand.vanNonRealtime
+                    || frame.command == ECPCommand.vanCustomize {
+                    let hex = frame.payload.map { String(format: "%02X", $0) }.joined(separator: " ")
+                    FrameLogger.shared.logEvent("TELEMETRIA: RX cmd \(frame.command) (\(frame.payload.count) bytes): \(hex)")
+                }
                 if frame.command == ECPCommand.connHandshake,
                    let status = ECPHandshake.parseHandshakeStatus(frame.payload) {
                     handshakeStatus = status.status
@@ -735,6 +767,7 @@ extension BLEManager: CBPeripheralDelegate {
                     if status.status == 2 {
                         state = .connected
                         offerWifiBridgeIfNeeded()
+                        sendVanHandshakeIfNeeded()
                     }
                 }
                 if frame.command == ECPCommand.networkInterfaceReport,

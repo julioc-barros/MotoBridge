@@ -21,7 +21,12 @@ public final class TelemetryStore: ObservableObject {
 
     public init(bleManager: BLEManager) {
         cancellable = bleManager.incomingFrames.sink { [weak self] frame in
-            guard frame.command == ECPCommand.vanRealtime else { return }
+            // Entrada 30: aceita também cmd 51 (VAN_NON_REALTIME) e 52 (VAN_CUSTOMIZE) —
+            // se o experimento do cmd 49 destravar o push, qualquer um dos três pode ser
+            // o primeiro a chegar, e todos aparecem na aba pra inspeção.
+            guard frame.command == ECPCommand.vanRealtime
+                || frame.command == ECPCommand.vanNonRealtime
+                || frame.command == ECPCommand.vanCustomize else { return }
             self?.ingest(frame.payload)
         }
     }

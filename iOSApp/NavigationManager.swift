@@ -289,6 +289,12 @@ public final class NavigationManager: NSObject, ObservableObject {
 
     // MARK: - Início/fim de navegação
 
+    /// Coordenada do destino atual (entrada 30) — usada pelo botão "Salvar destino"
+    /// da UI pra guardar o favorito com a coordenada JÁ resolvida, sem nova busca.
+    public var destinationCoordinate: CLLocationCoordinate2D? {
+        destinationItem?.placemark.coordinate
+    }
+
     public func startNavigation(to destination: MKMapItem) async {
         guard let origin = locationManager.location else {
             state = .error("Sem localização atual ainda")

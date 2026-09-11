@@ -3,6 +3,52 @@ import MapKit
 import MotoBridgeProtocol
 import UIKit
 
+/// Identificador do build (entrada 30). O CI não carimba número de build visível, então
+/// este rótulo é atualizado MANUALMENTE a cada lote de mudanças — é como se confere na
+/// rua se o TestFlight realmente entregou o build novo. Formato: entrada do changelog
+/// (ESTADO_DO_PROJETO.md) + data. ATUALIZAR SEMPRE que subir um lote novo.
+enum AppBuildInfo {
+    static let label = "entrada 30 — 11/09/2026"
+}
+
+/// Logo vetorial do MotoBridge (entrada 30): arco de ponte + seta de navegação,
+/// desenhada em Path puro (o SF Symbol "motorcycle" só existe no iOS 17+; o alvo é 16).
+/// Original, sem marca de terceiros. Usada como cabeçalho da aba Conexão — ícone do
+/// app (Asset catalog) fica pra depois, porque gerar PNG confiável sem Mac é arriscado.
+struct MotoBridgeLogo: View {
+    var size: CGFloat = 56
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: size * 0.22, style: .continuous)
+                .fill(LinearGradient(colors: [Color(red: 0.05, green: 0.35, blue: 0.9),
+                                              Color(red: 0.0, green: 0.15, blue: 0.45)],
+                                     startPoint: .topLeading, endPoint: .bottomTrailing))
+            // Arco da ponte + tabuleiro
+            Path { path in
+                let w = size, h = size
+                path.move(to: CGPoint(x: w * 0.12, y: h * 0.72))
+                path.addQuadCurve(to: CGPoint(x: w * 0.88, y: h * 0.72),
+                                  control: CGPoint(x: w * 0.5, y: h * 0.28))
+                path.move(to: CGPoint(x: w * 0.08, y: h * 0.78))
+                path.addLine(to: CGPoint(x: w * 0.92, y: h * 0.78))
+            }
+            .stroke(Color.white, style: StrokeStyle(lineWidth: size * 0.06, lineCap: .round))
+            // Seta de navegação sobre o arco
+            Path { path in
+                let w = size, h = size
+                path.move(to: CGPoint(x: w * 0.5, y: h * 0.18))
+                path.addLine(to: CGPoint(x: w * 0.62, y: h * 0.5))
+                path.addLine(to: CGPoint(x: w * 0.5, y: h * 0.42))
+                path.addLine(to: CGPoint(x: w * 0.38, y: h * 0.5))
+                path.closeSubpath()
+            }
+            .fill(Color(red: 0.3, green: 0.85, blue: 1.0))
+        }
+        .frame(width: size, height: size)
+    }
+}
+
 struct ContentView: View {
     @EnvironmentObject private var ble: BLEManager
     @EnvironmentObject private var navigation: NavigationManager
@@ -62,6 +108,21 @@ private struct ConnectionTab: View {
     var body: some View {
         NavigationView {
             List {
+                // Entrada 30: logo + identificador do build (pedido: "número da build em
+                // algum lugar para eu identificar" — confere na rua se o TestFlight
+                // entregou o build novo).
+                Section {
+                    HStack(spacing: 14) {
+                        MotoBridgeLogo()
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("MotoBridge").font(.title3.bold())
+                            Text(AppBuildInfo.label)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
                 Section("Status") {
                     LabeledContent("Estado", value: describe(ble.state))
                     if let status = ble.handshakeStatus {
@@ -74,14 +135,8 @@ private struct ConnectionTab: View {
                         .autocorrectionDisabled()
                     SecureField("Senha do Hotspot Pessoal", text: $hotspotConfig.password)
                     LabeledContent("Ponte mirror", value: describe(mirrorBridge.status))
-                    Text("Ligue o Hotspot Pessoal em Ajustes primeiro (iOS não deixa um "
-                         + "app de terceiro criar hotspot sozinho). Preencha aqui as "
-                         + "mesmas credenciais — são mandadas ao painel (cmd 82) assim "
-                         + "que a conexão BLE fecha, testando se a ponte WiFi (mirror) "
-                         + "é o passo que falta pro painel sair da tela de pareamento. "
-                         + "Ver ESTADO_DO_PROJETO.md, seção 7.1.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+                    // Texto explicativo do hotspot removido na entrada 30 (pedido: "quero
+                    // apenas usar") — o racional completo segue em ESTADO_DO_PROJETO.md 7.1.
                 }
                 Section {
                     Button(action: { ble.startScan() }) {
@@ -103,18 +158,8 @@ private struct ConnectionTab: View {
                         Label("Reiniciar conexão (reset completo)", systemImage: "arrow.clockwise.circle")
                     }
                 }
-                Section {
-                    Text("Scan filtra pelo UUID de anúncio real do painel (6967) e, se "
-                         + "não achar nada em ~6s, cai pra um scan sem filtro casando pelo "
-                         + "nome \"WSB_EC_…\". O UUID de serviço GATT (0000b360…bcbc) só é "
-                         + "usado depois de conectar — corrigido em 2026-09-08 (a versão "
-                         + "anterior filtrava o scan com esse UUID, que nunca aparece no "
-                         + "anúncio, e por isso travava em \"scanning\" pra sempre). Se "
-                         + "ainda travar, veja a aba Debug: as entradas SCAN mostram tudo "
-                         + "que foi encontrado por perto, mesmo sem conectar.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
+                // Seção explicativa do scan (UUID 6967 / fallback por nome) removida na
+                // entrada 30 — o histórico técnico segue em ESTADO_DO_PROJETO.md.
             }
             .navigationTitle("MotoBridge")
         }
@@ -161,6 +206,9 @@ private struct NavigationTab: View {
     @EnvironmentObject private var ble: BLEManager
     @Binding var showPanelView: Bool
     @State private var query: String = ""
+    // Entrada 30: favoritos persistidos (UserDefaults). @StateObject aqui porque só esta
+    // aba usa — não precisa poluir o environment do app inteiro.
+    @StateObject private var savedPlaces = SavedPlacesStore()
 
     var body: some View {
         NavigationView {
@@ -205,28 +253,50 @@ private struct NavigationTab: View {
             // da List e a render (muda a CADA tecla).
             // (Closures em Swift NÃO fazem splat de tupla — o elemento chega como uma
             // tupla (offset, element) única, daí o `pair` + `let` em vez de `_, s in`.)
-            List(Array(navigation.searchSuggestions.enumerated()), id: \.offset) { pair in
-                let suggestion = pair.element
-                Button {
-                    // Pede o upgrade pra `.authorizedAlways` bem no momento em que a
-                    // navegação começa — é o momento natural/recomendado pela Apple pra esse
-                    // prompt (usuário acabou de pedir a feature que precisa dele), e cobre o
-                    // caso de `.onAppear` (ligado em ContentView) só ter conseguido o
-                    // `.whenInUse` inicial. Sem isso, guiar com o celular bloqueado não
-                    // funciona (ver ESTADO_DO_PROJETO.md seção 7.7).
-                    navigation.requestAuthorization()
-                    Task {
-                        // A sugestão é só texto — resolve em MKMapItem (com coordenada)
-                        // antes de traçar a rota.
-                        if let item = await navigation.resolve(suggestion) {
-                            await navigation.startNavigation(to: item)
+            List {
+                // Entrada 30: locais salvos — aparecem quando não há sugestões de busca
+                // (busca vazia = tela inicial da aba). Um toque já traça a rota, sem
+                // busca de rede pra resolver o endereço (a coordenada já está salva).
+                if navigation.searchSuggestions.isEmpty, !savedPlaces.places.isEmpty {
+                    Section("Locais salvos") {
+                        ForEach(savedPlaces.places) { place in
+                            Button {
+                                navigation.requestAuthorization()
+                                Task {
+                                    await navigation.startNavigation(to: place.mapItem)
+                                }
+                            } label: {
+                                Label(place.name, systemImage: "star.fill")
+                            }
+                        }
+                        .onDelete { offsets in
+                            savedPlaces.remove(atOffsets: offsets)
                         }
                     }
-                } label: {
-                    VStack(alignment: .leading) {
-                        Text(suggestion.title)
-                        if !suggestion.subtitle.isEmpty {
-                            Text(suggestion.subtitle).font(.caption).foregroundStyle(.secondary)
+                }
+                ForEach(Array(navigation.searchSuggestions.enumerated()), id: \.offset) { pair in
+                    let suggestion = pair.element
+                    Button {
+                        // Pede o upgrade pra `.authorizedAlways` bem no momento em que a
+                        // navegação começa — é o momento natural/recomendado pela Apple pra esse
+                        // prompt (usuário acabou de pedir a feature que precisa dele), e cobre o
+                        // caso de `.onAppear` (ligado em ContentView) só ter conseguido o
+                        // `.whenInUse` inicial. Sem isso, guiar com o celular bloqueado não
+                        // funciona (ver ESTADO_DO_PROJETO.md seção 7.7).
+                        navigation.requestAuthorization()
+                        Task {
+                            // A sugestão é só texto — resolve em MKMapItem (com coordenada)
+                            // antes de traçar a rota.
+                            if let item = await navigation.resolve(suggestion) {
+                                await navigation.startNavigation(to: item)
+                            }
+                        }
+                    } label: {
+                        VStack(alignment: .leading) {
+                            Text(suggestion.title)
+                            if !suggestion.subtitle.isEmpty {
+                                Text(suggestion.subtitle).font(.caption).foregroundStyle(.secondary)
+                            }
                         }
                     }
                 }
@@ -276,12 +346,8 @@ private struct NavigationTab: View {
                 .padding(.horizontal)
             }
 
-            if ble.state != .connected {
-                Text("Conecte no painel primeiro pra mandar a navegação por BLE.")
-                    .font(.footnote)
-                    .foregroundStyle(.orange)
-                    .padding()
-            }
+            // Aviso "conecte no painel primeiro" removido na entrada 30 (pedido: "quero
+            // apenas usar") — o estado da conexão já aparece na aba Conexão.
         }
     }
 
@@ -320,6 +386,24 @@ private struct NavigationTab: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .padding(.horizontal)
+
+                // Entrada 30: salvar o destino atual como favorito — aqui porque neste
+                // momento a coordenada já está resolvida e comprovadamente certa (a rota
+                // foi traçada até ela).
+                if let coordinate = navigation.destinationCoordinate,
+                   let name = navigation.destinationName {
+                    if savedPlaces.contains(name: name) {
+                        Label("Destino salvo", systemImage: "star.fill")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Button {
+                            savedPlaces.add(name: name, coordinate: coordinate)
+                        } label: {
+                            Label("Salvar destino", systemImage: "star")
+                        }
+                    }
+                }
             }
 
             Button(role: .destructive) {
@@ -329,12 +413,8 @@ private struct NavigationTab: View {
             }
             .padding()
 
-            Text("Ícone de manobra (crossCode) enviado ao painel é heurístico — ainda "
-                 + "não calibrado visualmente contra o painel real. Ver aviso em "
-                 + "NavigationManager.swift.")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .padding(.horizontal)
+            // Disclaimer do crossCode heurístico removido na entrada 30 (pedido: "quero
+            // apenas usar") — o aviso técnico segue em NavigationManager.swift.
         }
         .padding()
     }
@@ -348,14 +428,9 @@ private struct TelemetryTab: View {
     var body: some View {
         NavigationView {
             List {
-                Section {
-                    Text("Layout dos bytes de telemetria ainda não foi validado contra "
-                         + "tráfego real (ver ECPTelemetry.swift). Os valores abaixo são "
-                         + "brutos — só pra calibração, não confie neles ainda.")
-                        .font(.footnote)
-                        .foregroundStyle(.orange)
-                }
-                Section("Campos recebidos (\(telemetry.frameCount) frames)") {
+                // Disclaimer longo removido na entrada 30 — mas o rótulo "brutos" fica:
+                // o layout dos bytes segue NÃO validado (ver ECPTelemetry.swift).
+                Section("Campos recebidos — valores brutos (\(telemetry.frameCount) frames)") {
                     if telemetry.rawFields.isEmpty {
                         Text("Nenhum frame de telemetria recebido ainda.")
                             .foregroundStyle(.secondary)
@@ -394,21 +469,8 @@ private struct DebugTab: View {
     var body: some View {
         NavigationView {
             List {
-                Section {
-                    Text("Log bruto (TX = celular→painel, RX = painel→celular já "
-                         + "reassemblado, RX-raw = notificação BLE crua, SCAN = periférico "
-                         + "achado durante a busca, EVENT = ciclo de vida BLE (conectou/"
-                         + "desconectou/erro), MARCA = anotação manual sua). "
-                         + "Deixa essa aba aberta durante o teste na moto — conecta, navega, "
-                         + "deixa a telemetria rolar — e no fim toca em Exportar. Se \"Conectar "
-                         + "ao painel\" ainda travar, as entradas SCAN aqui mostram exatamente "
-                         + "o que o app está vendo por perto, mesmo sem conseguir conectar. "
-                         + "O log também autosalva sozinho a cada ~15 entradas (arquivo "
-                         + "motobridge_autosave.txt), então mesmo se o app fechar sozinho não "
-                         + "perde o teste todo.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
+                // Legenda do log (TX/RX/RX-raw/SCAN/EVENT/MARCA + autosave) removida na
+                // entrada 30 — a explicação segue em FrameLogger.swift/ESTADO_DO_PROJETO.md.
                 // Seções de botões experimentais BLE (cmd 5/20/NAVI_END e cmd 2/86/7/87/85)
                 // removidas em 2026-09-11 a pedido do usuário (25º teste): nenhum desses
                 // comandos jamais produziu reação no painel em nenhum teste de campo. Os

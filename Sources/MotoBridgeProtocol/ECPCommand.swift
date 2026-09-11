@@ -24,6 +24,7 @@ public enum ECPCommand {
     public static let vanHandshake: UInt8 = 49                 // handshake de dados do veículo
     public static let vanRealtime: UInt8 = 50                   // C2P — telemetria em tempo real. Layout NÃO confirmado.
     public static let vanNonRealtime: UInt8 = 51                 // C2P — telemetria não crítica
+    public static let vanCustomize: UInt8 = 52                    // C2P — telemetria customizada (PacketCommand.java:28)
     public static let connHandshake: UInt8 = 80                   // ambos sentidos — handshake/keepalive (0x50). Validado.
     public static let connAck: UInt8 = 81                          // ack do handshake (0x51)
     // Descobertos na captura real (não estavam documentados nas classes decompiladas):
