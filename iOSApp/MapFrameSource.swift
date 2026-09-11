@@ -465,26 +465,23 @@ final class MapFrameSource {
             (" modo mapa (celular bloqueado) " as NSString)
                 .draw(at: CGPoint(x: mapRect.minX + 8, y: 8), withAttributes: badgeAttrs)
 
-            // Relógio (entrada 28, pedido do 26º teste de "mais itens" no painel) —
-            // canto superior direito da área de mapa, mesmo estilo de selo.
-            let clockAttrs: [NSAttributedString.Key: Any] = [
-                .font: UIFont.monospacedDigitSystemFont(ofSize: 18, weight: .bold),
-                .foregroundColor: UIColor.white,
-                .backgroundColor: UIColor.black.withAlphaComponent(0.6),
+            // Relógio da entrada 28 REMOVIDO (feedback: o painel da moto já mostra
+            // relógio/velocidade/conexão abaixo do espelhamento). No lugar, a atribuição
+            // dos tiles OSM (entrada 29 — obrigatória pela licença ODbL/CARTO).
+            let attributionAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 10, weight: .regular),
+                .foregroundColor: UIColor.lightGray,
+                .backgroundColor: UIColor.black.withAlphaComponent(0.5),
             ]
-            let clock = (" " + clockFormatter.string(from: Date()) + " ") as NSString
-            let clockSize = clock.size(withAttributes: clockAttrs)
-            clock.draw(at: CGPoint(x: mapRect.maxX - clockSize.width - 8, y: 8), withAttributes: clockAttrs)
+            let attribution = " © OpenStreetMap © CARTO " as NSString
+            let attributionSize = attribution.size(withAttributes: attributionAttrs)
+            attribution.draw(
+                at: CGPoint(x: mapRect.maxX - attributionSize.width - 6,
+                            y: mapRect.maxY - attributionSize.height - 6),
+                withAttributes: attributionAttrs
+            )
         }
     }
-
-    /// `DateFormatter` é caro de criar — um só, reusado por frame (só é lido na thread
-    /// de render do MainActor, sem concorrência).
-    private static let clockFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "HH:mm"
-        return f
-    }()
 
     /// Rota + posição em projeção equiretangular local (bom o bastante pra uma janela de
     /// ~500m: o erro de curvatura da Terra nessa escala é sub-pixel), rotacionada pra

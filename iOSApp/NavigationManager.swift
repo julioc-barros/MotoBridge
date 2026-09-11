@@ -316,8 +316,8 @@ public final class NavigationManager: NSObject, ObservableObject {
             cacheRouteCoords(firstRoute)
             offRouteStreak = 0
             state = .navigating
-            // Entrada (25): começa a baixar os tiles de mapa real da rota (em foreground)
-            // pro modo bloqueado compor um mapa de verdade — ver MapSnapshotCache.swift.
+            // Entrada (25/29): começa a baixar os tiles de mapa real da rota (OSM, com
+            // cache em disco — baixa até em background) — ver MapSnapshotCache.swift.
             MapSnapshotCache.shared.routeDidChange(firstRoute)
             // EXPERIMENTAL (ver ESTADO_DO_PROJETO.md 7.9 e comentário em ECPNavigation.buildGuideFrame):
             // tentativa de "abrir" a tela de guia no painel antes de mandar o feed de cmd 20 —

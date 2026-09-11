@@ -68,20 +68,16 @@ struct PanelView: View {
                 location: navigation.lastLocation,
                 showsTraffic: navigation.trafficRoutingEnabled
             )
-            // Relógio (entrada 28, "mais itens" do 26º teste) — atualiza a cada minuto;
-            // mesmo canto do relógio do modo bloqueado (MapFrameSource) pra consistência.
-            .overlay(alignment: .topTrailing) {
-                // .everyMinute alinha o tick à virada do minuto (com .periodic(from: .now)
-                // o relógio podia ficar até 59s atrasado dependendo de quando a view nasceu).
-                TimelineView(.everyMinute) { context in
-                    Text(context.date.formatted(date: .omitted, time: .shortened))
-                        .font(.system(size: 18, weight: .bold, design: .monospaced))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.black.opacity(0.6))
-                }
-                .padding(8)
+            // Relógio da entrada 28 REMOVIDO (feedback: o painel da moto já mostra
+            // relógio/velocidade/conexão abaixo do espelhamento). Atribuição OSM
+            // (entrada 29) — obrigatória pela licença dos tiles.
+            .overlay(alignment: .bottomTrailing) {
+                Text("© OpenStreetMap © CARTO")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.gray)
+                    .padding(.horizontal, 4)
+                    .background(Color.black.opacity(0.5))
+                    .padding(4)
             }
         }
         .background(Color.black)
@@ -209,10 +205,10 @@ struct PanelView: View {
 private struct PanelMapView: UIViewRepresentable {
     let route: MKRoute?
     let location: CLLocation?
-    /// Entrada 27: camada de trânsito colorida (verde/amarelo/vermelho) do MapKit —
-    /// `MKMapView.showsTraffic` (iOS 9+), online. Só no mapa de FOREGROUND: os tiles do
-    /// modo bloqueado (MKMapSnapshotter) não suportam trânsito de forma confiável e a
-    /// cor congelaria no cache de qualquer jeito.
+    /// Entrada 27: `showsTraffic` da Apple. Entrada 29: com a base OSM substituindo o
+    /// mapa Apple (`canReplaceMapContent`), esta camada NÃO desenha mais — mantida
+    /// inócua caso a base OSM seja revertida; o indicador "+X min trânsito" e a troca
+    /// automática de rota (MKDirections) continuam funcionando normalmente.
     let showsTraffic: Bool
 
     func makeUIView(context: Context) -> MKMapView {
@@ -224,6 +220,17 @@ private struct PanelMapView: UIViewRepresentable {
         map.pointOfInterestFilter = .excludingAll
         map.showsBuildings = false
         map.isPitchEnabled = false
+        // Entrada 29: base OSM (mesmo template/tema do modo bloqueado) NO LUGAR do mapa
+        // Apple — `canReplaceMapContent` esconde a base da Apple e o MKMapView vira só
+        // motor de câmera/render dos nossos tiles. Mesmo nível (.aboveRoads) da polyline:
+        // dentro do nível vale a ordem de inserção, e o OSM entra primeiro (fica abaixo).
+        // HONESTO: `showsTraffic` da Apple NÃO desenha sobre base substituída — a camada
+        // colorida de trânsito do foreground morre com o OSM (o "+X min trânsito" e a
+        // troca de rota continuam, são MKDirections e independem da base).
+        let osm = MKTileOverlay(urlTemplate: MapSnapshotCache.tileURLTemplate)
+        osm.canReplaceMapContent = true
+        osm.maximumZ = 19
+        map.addOverlay(osm, level: .aboveRoads)
         return map
     }
 
@@ -233,8 +240,9 @@ private struct PanelMapView: UIViewRepresentable {
         }
         // Rota (re)desenhada só quando muda de fato — comparar por identidade basta
         // (o NavigationManager troca o objeto MKRoute inteiro a cada rota nova).
+        // NUNCA remover o MKTileOverlay (a base OSM vive pra sempre).
         if context.coordinator.renderedRoute !== route {
-            map.removeOverlays(map.overlays)
+            map.removeOverlays(map.overlays.filter { !($0 is MKTileOverlay) })
             if let route {
                 map.addOverlay(route.polyline, level: .aboveRoads)
             }
@@ -265,6 +273,9 @@ private struct PanelMapView: UIViewRepresentable {
         var lastHeading: CLLocationDirection = 0
 
         func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
+            if let tileOverlay = overlay as? MKTileOverlay {
+                return MKTileOverlayRenderer(tileOverlay: tileOverlay)
+            }
             guard let polyline = overlay as? MKPolyline else { return MKOverlayRenderer(overlay: overlay) }
             let renderer = MKPolylineRenderer(polyline: polyline)
             renderer.strokeColor = .systemBlue

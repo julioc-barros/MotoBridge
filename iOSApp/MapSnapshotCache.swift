@@ -2,30 +2,34 @@ import Foundation
 import MapKit
 import UIKit
 
-/// Entrada (25) — o "mapa 100%" do modo bloqueado (decisão do Julio no 23º/24º teste:
-/// "os dois em sequência", este é o passo maior).
+/// Entrada (29) — mapa OSM ("Tente implementar o mapa inteiro com OSM para a gente ver
+/// se dá certo"). Substitui o `MKMapSnapshotter` (entrada 25) por composição CPU de
+/// tiles raster OpenStreetMap (tema escuro CARTO), o que muda TRÊS limitações de uma vez:
 ///
-/// PROBLEMA: em background o iOS bloqueia GPU/Metal, então `MKMapSnapshotter` pendura
-/// (provado em campo no 20º teste) e o `MapFrameSource` desenha só um mapa vetorial pobre
-/// ("uns traços em azul" — 23º/24º testes).
+/// 1. **Funciona em BACKGROUND**: o snapshotter renderiza via GPU/Metal e pendurava com
+///    o app em background (20º teste). Baixar PNG por URLSession + compor com
+///    UIGraphicsImageRenderer é CPU puro — o mesmo caminho raster já validado em campo.
+///    O gate de foreground do prefetch FOI REMOVIDO: com o background mode `location`
+///    ativo o app segue vivo e baixando tiles novos depois de um recálculo bloqueado.
+/// 2. **Cache OFFLINE em disco** (pedido do 26º teste): cada tile OSM 256px vai pra
+///    `Caches/osm_tiles/` e é reusado pra sempre (poda por tamanho no init). Trajetos
+///    repetidos ficam 100% offline na parte do MAPA. (O recálculo de ROTA continua
+///    online — MKDirections; roteamento offline é um projeto futuro.)
+/// 3. O interim dos `retiredTiles` (entrada 28) continua valendo pra quando a rede cair
+///    no meio do recálculo.
 ///
-/// SOLUÇÃO: tirar os snapshots REAIS (ruas, nomes) ANTECIPADAMENTE, em FOREGROUND (GPU
-/// permitida), ao longo da rota — e guardá-los como bitmaps. No modo bloqueado, o
-/// `MapFrameSource` compõe esses bitmaps em CPU pura (rotação course-up via CGContext,
-/// que é raster CPU no nosso caminho já validado em campo) — nenhum toque em GPU.
+/// O produto final é o MESMO `Tile` de antes (bitmap 800×800 norte-pra-cima, 1600m,
+/// 2 m/px por construção) — o `MapFrameSource` não precisou mudar NADA na composição.
 ///
-/// Modelo: "tiles" quadrados norte-pra-cima centrados em pontos a cada
-/// `centersSpacingMeters` ao longo da polyline da rota. Só uma janela deslizante ao redor
-/// da posição atual fica em memória (~9 tiles ≈ 23MB) — tiles muito atrás são descartados
-/// e os à frente são baixados conforme o GPS avança (sempre em foreground; em background
-/// nada é baixado, só consumido).
+/// Fonte dos tiles: CARTO dark_all (base OSM, tema escuro = legível com sol/viseira,
+/// mesmo tema do resto do app; atribuição "© OpenStreetMap © CARTO" desenhada nos dois
+/// modos). Alternativa clara caso o CARTO bloqueie: https://tile.openstreetmap.org/{z}/{x}/{y}.png
 @MainActor
 final class MapSnapshotCache {
     static let shared = MapSnapshotCache()
 
-    /// Um snapshot norte-pra-cima + os números necessários pra CPU compor sem o objeto
-    /// `MKMapSnapshotter.Snapshot` (que só existe no momento da captura): posição do
-    /// centro geográfico DENTRO da imagem (em points) e a escala metros-por-point.
+    /// Um bitmap norte-pra-cima + os números pra CPU compor: posição do centro
+    /// geográfico DENTRO da imagem (points) e a escala metros-por-point.
     struct Tile {
         let image: UIImage
         let center: CLLocationCoordinate2D
@@ -35,81 +39,91 @@ final class MapSnapshotCache {
     }
 
     /// Lado do tile em metros. 1600m com viewport de ~500m dá margem pra rotação
-    /// course-up sem mostrar borda na maioria das posições (e o `MapFrameSource` compõe
-    /// até 2 tiles pra cobrir as emendas).
+    /// course-up sem mostrar borda (o `MapFrameSource` compõe até 2 pra cobrir emendas).
     private static let tileSpanMeters: CLLocationDistance = 1600
-    /// Lado do tile em points (displayScale forçado a 1 ⇒ points == pixels). 800px pra
-    /// 1600m = 2m/px; no viewport de 500m o upscale é ~1.9× — ruas e nomes legíveis.
+    /// 800px pra 1600m = exatamente 2 m/px (por construção da composição Mercator).
     private static let tileSizePoints = CGSize(width: 800, height: 800)
-    /// Espaçamento dos centros ao longo da rota — 600m com tiles de 1600m = sobreposição
-    /// grande de propósito (a posição atual nunca fica a mais de ~300m de um centro).
+    /// Espaçamento dos centros ao longo da rota — sobreposição grande de propósito.
     private static let centersSpacingMeters: CLLocationDistance = 600
-    /// Janela deslizante: quantos tiles atrás/à frente do mais próximo manter em memória.
     private static let windowBehind = 1
     private static let windowAhead = 7
-    /// Teto duro de tiles em memória (~2.56MB cada) — eviction remove os mais distantes.
     private static let maxTiles = 12
 
-    /// Centros planejados (um por tile, na ordem da rota).
+    // MARK: OSM
+
+    /// z16 ≈ 2.2 m/px em latitudes do Brasil — casa com os 2 m/px do nosso bitmap com
+    /// upscale desprezível, e cada Tile de 1600m consome só ~9–16 tiles OSM de 256px.
+    private static let osmZoom = 16
+    /// Compartilhado com o `PanelView` (MKTileOverlay usa o mesmo template).
+    static let tileURLTemplate = "https://basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png"
+    /// Teto do cache em disco (~30KB/tile ⇒ ~5000 tiles ≈ uma cidade inteira).
+    private static let maxDiskCacheBytes: Int64 = 150 * 1024 * 1024
+
+    private static let diskCacheURL: URL = {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("osm_tiles", isDirectory: true)
+    }()
+
+    /// UA identificando o app (política de uso dos serviços de tile) + timeout curto
+    /// (o watchdog manual do snapshotter foi substituído por isto).
+    private let session: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 10
+        config.httpAdditionalHeaders = ["User-Agent": "MotoBridge/1.0 (github.com/julioc-barros/MotoBridge)"]
+        config.urlCache = nil // cache próprio em disco, sem duplicar
+        return URLSession(configuration: config)
+    }()
+
+    private enum OSMError: LocalizedError {
+        case badURL
+        case badResponse
+        var errorDescription: String? {
+            switch self {
+            case .badURL: return "URL de tile inválida"
+            case .badResponse: return "resposta inválida do servidor de tiles"
+            }
+        }
+    }
+
+    // MARK: Estado
+
     private var routeCenters: [CLLocationCoordinate2D] = []
-    /// Tiles prontos, chaveados pelo índice em `routeCenters`.
     private var tiles: [Int: Tile] = [:]
-    /// Entrada 28 (26º teste: "quando vai por um caminho bem diferente ele some as ruas
-    /// e volta a ficar só o caminho azul") — tiles "aposentados" da rota ANTERIOR.
-    /// Cenário: recálculo de rota em BACKGROUND (agora funciona — GPS destravado) chama
-    /// `routeDidChange`, que antes ZERAVA o cache; como em background nada baixa
-    /// (snapshotter pendura), o modo bloqueado perdia o mapa real na hora e caía pro
-    /// vetorial. Agora os tiles da rota velha são mantidos aqui e continuam sendo
-    /// candidatos no `bestTiles` — o usuário acabou de sair daquele corredor, então eles
-    /// ainda cobrem a vizinhança. Evicção: por distância (>3.2km da posição) no
-    /// `locationDidUpdate`, por superposição quando um tile novo baixa, e teto duro.
+    /// Entrada 28 — tiles "aposentados" da rota ANTERIOR: num recálculo, continuam
+    /// candidatos no `bestTiles` até os novos baixarem (agora baixam até em background,
+    /// mas SEM REDE eles seguem sendo a única cobertura real).
     private var retiredTiles: [Tile] = []
-    /// 6 × ~2.56MB ≈ 15MB — cobre os últimos ~3.6km do corredor antigo sem arriscar o
-    /// teto de memória de background (o app já segura o pipeline de vídeo inteiro).
     private static let maxRetiredTiles = 6
     private static let retiredEvictionDistance: CLLocationDistance = tileSpanMeters * 2
-    /// Índice do centro mais próximo da última posição conhecida.
     private var lastNearestIndex = 0
-    /// Só baixa em foreground — em background o snapshotter pendura (20º teste).
-    private var isForeground = true
-    private var snapshotter: MKMapSnapshotter?
-    private var snapshotInFlightIndex: Int?
-    /// Invalida completions/watchdogs de rotas antigas (mesmo padrão do
-    /// `restartGeneration` do pipeline).
+    private var buildInFlightIndex: Int?
+    /// Invalida builds/retries de rotas antigas.
     private var generation = 0
-    /// Falhas por índice — depois de `maxFailuresPerTile` o índice é pulado (evita
-    /// loop quente re-tentando o mesmo tile pra sempre, ex.: modo avião).
     private var failureCounts: [Int: Int] = [:]
     private static let maxFailuresPerTile = 3
-    /// Pausa antes de re-tentar a fila após uma falha (não martelar rede/serviço).
     private static let retryDelayNs: UInt64 = 2_000_000_000
 
     private init() {
-        NotificationCenter.default.addObserver(
-            forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in self?.handleBackground() }
-        }
+        try? FileManager.default.createDirectory(at: Self.diskCacheURL, withIntermediateDirectories: true)
+        // Voltar ao foreground re-tenta tiles que desistiram (rede pode ter voltado).
+        // O observer de background foi REMOVIDO: nada mais precisa ser cancelado —
+        // download+composição são CPU/rede puros e continuam em background.
         NotificationCenter.default.addObserver(
             forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main
         ) { [weak self] _ in
             Task { @MainActor in self?.handleForeground() }
         }
+        Self.pruneDiskCache()
     }
 
     // MARK: - API (chamada pelo NavigationManager, tudo MainActor)
 
-    /// Rota nova (ou `nil` ao encerrar navegação): replaneja os centros e zera o cache
-    /// indexado — mas APOSENTA os tiles já baixados em vez de jogar fora (entrada 28,
-    /// ver `retiredTiles`): num recálculo em background eles são a única cobertura de
-    /// mapa real disponível até o próximo foreground.
+    /// Rota nova (ou `nil` ao encerrar): replaneja centros, zera o cache indexado mas
+    /// APOSENTA os tiles já prontos (entrada 28).
     func routeDidChange(_ route: MKRoute?) {
         generation &+= 1
-        snapshotter?.cancel()
-        snapshotter = nil
-        snapshotInFlightIndex = nil
+        buildInFlightIndex = nil
         if route != nil, !tiles.isEmpty {
-            // Mais recentes primeiro (eram os da janela ao redor da posição atual).
             retiredTiles = Array((retiredTiles + tiles.values).suffix(Self.maxRetiredTiles))
         }
         tiles.removeAll()
@@ -121,14 +135,13 @@ final class MapSnapshotCache {
             return
         }
         routeCenters = Self.planCenters(along: route.polyline)
-        let retainedNote = retiredTiles.isEmpty ? "" : " — \(retiredTiles.count) tile(s) da rota anterior mantidos pro modo bloqueado"
-        FrameLogger.shared.logEvent("MapSnapshotCache: rota nova — \(routeCenters.count) tiles planejados (\(Int(Self.tileSpanMeters))m cada, espaçados \(Int(Self.centersSpacingMeters))m)\(retainedNote)")
+        let retainedNote = retiredTiles.isEmpty ? "" : " — \(retiredTiles.count) tile(s) da rota anterior mantidos"
+        FrameLogger.shared.logEvent("MapSnapshotCache: rota nova — \(routeCenters.count) tiles OSM planejados (\(Int(Self.tileSpanMeters))m cada, espaçados \(Int(Self.centersSpacingMeters))m)\(retainedNote)")
         prefetchNextIfNeeded()
     }
 
-    /// Posição nova: desliza a janela e baixa o que faltar (foreground); em qualquer
-    /// modo, descarta tiles aposentados que ficaram longe demais pra compor (>2× o
-    /// span — o `bestTiles` corta em 0.75× de qualquer jeito).
+    /// Posição nova: desliza a janela e baixa o que faltar (foreground OU background);
+    /// descarta aposentados longe demais pra compor.
     func locationDidUpdate(_ coordinate: CLLocationCoordinate2D) {
         if !retiredTiles.isEmpty {
             let mLat = 111_132.0
@@ -139,7 +152,7 @@ final class MapSnapshotCache {
                 return (east * east + north * north).squareRoot() > Self.retiredEvictionDistance
             }
         }
-        guard isForeground, !routeCenters.isEmpty else { return }
+        guard !routeCenters.isEmpty else { return }
         lastNearestIndex = nearestCenterIndex(to: coordinate)
         evictOutsideWindowIfNeeded()
         prefetchNextIfNeeded()
@@ -148,8 +161,6 @@ final class MapSnapshotCache {
     /// Melhores tiles pra compor a posição dada: até 2, do mais distante pro mais
     /// próximo (ordem de desenho — o mais próximo por cima cobre a emenda).
     func bestTiles(for coordinate: CLLocationCoordinate2D) -> [Tile] {
-        // Tiles da rota atual + aposentados da anterior (entrada 28) — o filtro de
-        // distância escolhe naturalmente o que cobre a posição, venha de onde vier.
         let pool = Array(tiles.values) + retiredTiles
         guard !pool.isEmpty else { return [] }
         let mLat = 111_132.0
@@ -169,33 +180,19 @@ final class MapSnapshotCache {
 
     // MARK: - Ciclo de vida
 
-    private func handleBackground() {
-        isForeground = false
-        // Snapshotter em background pendura (20º teste) — cancela e deixa a janela como está.
-        if snapshotInFlightIndex != nil {
-            FrameLogger.shared.logEvent("MapSnapshotCache: app foi pra background — snapshot em andamento cancelado (\(tiles.count) tiles em cache pro modo bloqueado)")
-        }
-        snapshotter?.cancel()
-        snapshotter = nil
-        snapshotInFlightIndex = nil
-    }
-
     private func handleForeground() {
-        isForeground = true
-        // Voltar ao foreground é um bom momento pra re-tentar tiles que tinham
-        // desistido (ex.: rede voltou depois de um túnel/modo avião).
         failureCounts.removeAll()
         prefetchNextIfNeeded()
     }
 
     // MARK: - Prefetch
 
-    /// Baixa UM tile por vez (o snapshotter é pesado; fila sequencial evita pressionar
-    /// rede/CPU enquanto o mirror real está rodando). Ordem: janela à frente primeiro.
+    /// UM Tile (800×800) por vez — dentro dele os ~9–16 tiles OSM baixam em paralelo,
+    /// mas Tiles são sequenciais pra não pressionar rede/CPU com o mirror rodando.
     private func prefetchNextIfNeeded() {
-        guard isForeground, snapshotInFlightIndex == nil, !routeCenters.isEmpty else { return }
+        guard buildInFlightIndex == nil, !routeCenters.isEmpty else { return }
         guard let index = nextMissingIndex() else { return }
-        startSnapshot(index: index)
+        startTileBuild(index: index)
     }
 
     private func desiredWindow() -> ClosedRange<Int> {
@@ -205,8 +202,6 @@ final class MapSnapshotCache {
     }
 
     private func nextMissingIndex() -> Int? {
-        // Da posição atual pra frente (o que o motociclista vai precisar primeiro),
-        // depois o de trás. Índices que já falharam demais são pulados.
         let window = desiredWindow()
         func wanted(_ index: Int) -> Bool {
             tiles[index] == nil && failureCounts[index, default: 0] < Self.maxFailuresPerTile
@@ -220,13 +215,11 @@ final class MapSnapshotCache {
         return nil
     }
 
-    /// Registra falha do índice e re-tenta a fila após uma pausa (Bug 3 do review:
-    /// sem isso, falha instantânea — ex.: sem rede — vira loop quente no mesmo tile).
     private func noteFailureAndRetryLater(index: Int, detail: String) {
         failureCounts[index, default: 0] += 1
         let count = failureCounts[index, default: 0]
         let suffix = count >= Self.maxFailuresPerTile ? " — desistindo deste tile" : ""
-        FrameLogger.shared.logEvent("MapSnapshotCache: snapshot do tile \(index + 1)/\(routeCenters.count) falhou (\(count)ª vez) — \(detail)\(suffix)")
+        FrameLogger.shared.logEvent("MapSnapshotCache: tile OSM \(index + 1)/\(routeCenters.count) falhou (\(count)ª vez) — \(detail)\(suffix)")
         let gen = generation
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: Self.retryDelayNs)
@@ -235,115 +228,47 @@ final class MapSnapshotCache {
         }
     }
 
-    private func startSnapshot(index: Int) {
+    private func startTileBuild(index: Int) {
         let center = routeCenters[index]
-        let options = MKMapSnapshotter.Options()
-        options.region = MKCoordinateRegion(
-            center: center,
-            latitudinalMeters: Self.tileSpanMeters,
-            longitudinalMeters: Self.tileSpanMeters
-        )
-        options.size = Self.tileSizePoints
-        // Dark (legível de dia com viseira, mesmo tema do resto) + displayScale 1
-        // (points==pixels, memória sob controle).
-        options.traitCollection = UITraitCollection(traitsFrom: [
-            UITraitCollection(userInterfaceStyle: .dark),
-            UITraitCollection(displayScale: 1),
-        ])
-        // `Options.preferredConfiguration` só existe no iOS 17+ (pegadinha: no MKMapView
-        // é 16+ — o CI #30 quebrou nisso). No 16, o default já é o mapa standard; só
-        // filtramos os POIs (API de 13+).
-        if #available(iOS 17.0, *) {
-            let config = MKStandardMapConfiguration(elevationStyle: .flat)
-            config.pointOfInterestFilter = .excludingAll
-            config.showsTraffic = false
-            options.preferredConfiguration = config
-        } else {
-            options.pointOfInterestFilter = .excludingAll
-        }
-
-        let snap = MKMapSnapshotter(options: options)
-        snapshotter = snap
-        snapshotInFlightIndex = index
+        buildInFlightIndex = index
         let gen = generation
         let started = Date()
-
-        snap.start(with: .main) { [weak self] snapshot, error in
-            Task { @MainActor in
-                // Guarda de identidade: completions de snapshotters já cancelados
-                // (watchdog/background) chegam mesmo assim — sem checar `=== snap`
-                // elas soltariam a fila de novo e criaria snapshotters duplicados.
-                guard let self, self.generation == gen,
-                      self.snapshotInFlightIndex == index, self.snapshotter === snap else { return }
-                self.snapshotInFlightIndex = nil
-                self.snapshotter = nil
-                if let snapshot {
-                    if self.store(snapshot: snapshot, index: index, center: center, started: started) {
-                        self.prefetchNextIfNeeded()
-                    } else {
-                        self.noteFailureAndRetryLater(index: index, detail: "geometria degenerada — descartado")
-                    }
-                } else {
-                    self.noteFailureAndRetryLater(index: index, detail: error?.localizedDescription ?? "sem detalhe")
-                }
-            }
-        }
-
-        // Watchdog: se nem sucesso nem erro vierem em 15s (rede ruim/limite do serviço),
-        // solta a fila — sem isso um snapshot pendurado congela o prefetch inteiro
-        // (mesma lição do `snapshotInFlight` da entrada (20)).
         Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 15_000_000_000)
-            guard self.generation == gen, self.snapshotInFlightIndex == index,
-                  self.snapshotter === snap else { return }
-            snap.cancel()
-            self.snapshotter = nil
-            self.snapshotInFlightIndex = nil
-            self.noteFailureAndRetryLater(index: index, detail: "sem resposta em 15s — cancelado")
+            do {
+                let tile = try await Self.buildTile(center: center, session: self.session)
+                guard self.generation == gen, self.buildInFlightIndex == index else { return }
+                self.buildInFlightIndex = nil
+                self.storeTile(tile, index: index, started: started)
+                self.prefetchNextIfNeeded()
+            } catch {
+                guard self.generation == gen, self.buildInFlightIndex == index else { return }
+                self.buildInFlightIndex = nil
+                self.noteFailureAndRetryLater(index: index, detail: error.localizedDescription)
+            }
         }
     }
 
-    /// Retorna `false` se o snapshot veio com geometria degenerada (não armazenado).
-    private func store(snapshot: MKMapSnapshotter.Snapshot, index: Int, center: CLLocationCoordinate2D, started: Date) -> Bool {
-        // Converte a geometria do snapshot em números simples ANTES de descartar o objeto:
-        // posição do centro na imagem + metros-por-point medidos com um ponto de prova
-        // ~222m ao norte (0.002° de latitude).
-        let centerPoint = snapshot.point(for: center)
-        let probe = CLLocationCoordinate2D(latitude: center.latitude + 0.002, longitude: center.longitude)
-        let probePoint = snapshot.point(for: probe)
-        let probeMeters = 0.002 * 111_132.0
-        let deltaY = abs(Double(centerPoint.y - probePoint.y))
-        guard deltaY > 0.1 else { return false }
-        let tile = Tile(
-            image: snapshot.image,
-            center: center,
-            centerPoint: centerPoint,
-            metersPerPoint: CGFloat(probeMeters / deltaY),
-            sizePoints: snapshot.image.size
-        )
+    private func storeTile(_ tile: Tile, index: Int, started: Date) {
         tiles[index] = tile
-        // Tile novo cobre a área — aposentados sobrepostos (centro a <0.5× span) já
-        // eram: libera a memória deles (entrada 28).
+        // Tile novo cobre a área — aposentados sobrepostos liberam memória (entrada 28).
         if !retiredTiles.isEmpty {
             let mLat = 111_132.0
-            let mLon = 111_320.0 * cos(center.latitude * .pi / 180)
+            let mLon = 111_320.0 * cos(tile.center.latitude * .pi / 180)
             let overlapDistance = Self.tileSpanMeters * 0.5
             retiredTiles.removeAll { retired in
-                let east = (retired.center.longitude - center.longitude) * mLon
-                let north = (retired.center.latitude - center.latitude) * mLat
+                let east = (retired.center.longitude - tile.center.longitude) * mLon
+                let north = (retired.center.latitude - tile.center.latitude) * mLat
                 return (east * east + north * north).squareRoot() < overlapDistance
             }
         }
         evictOutsideWindowIfNeeded()
         let ms = Int(Date().timeIntervalSince(started) * 1000)
-        FrameLogger.shared.logEvent("MapSnapshotCache: tile \(index + 1)/\(routeCenters.count) pronto em \(ms)ms (\(tiles.count) em cache)")
-        return true
+        FrameLogger.shared.logEvent("MapSnapshotCache: tile OSM \(index + 1)/\(routeCenters.count) pronto em \(ms)ms (\(tiles.count) em cache)")
     }
 
     private func evictOutsideWindowIfNeeded() {
         guard tiles.count > Self.maxTiles else { return }
         let window = desiredWindow()
-        // Remove primeiro os fora da janela, mais distantes do índice atual.
         let removable = tiles.keys
             .filter { !window.contains($0) }
             .sorted { abs($0 - lastNearestIndex) > abs($1 - lastNearestIndex) }
@@ -352,6 +277,120 @@ final class MapSnapshotCache {
             guard count > Self.maxTiles else { break }
             tiles.removeValue(forKey: key)
             count -= 1
+        }
+    }
+
+    // MARK: - Composição OSM (Web Mercator)
+
+    /// Monta o bitmap 800×800 (1600m, norte-pra-cima) centrado em `center` a partir dos
+    /// tiles raster OSM de 256px do zoom `osmZoom` — disco primeiro, rede se faltar.
+    /// `nonisolated` (revisão da entrada 29): rede/disco/decodificação/composição rodam
+    /// FORA da MainActor — os downloads paralelos não serializam I/O na main thread
+    /// (UIGraphicsImageRenderer é thread-safe; só o resultado volta pra MainActor).
+    private nonisolated static func buildTile(center: CLLocationCoordinate2D, session: URLSession) async throws -> Tile {
+        let z = osmZoom
+        let worldTiles = 1 << z
+        let n = Double(worldTiles) * 256.0
+        let clampedLat = min(85.05112878, max(-85.05112878, center.latitude))
+        let latRad = clampedLat * .pi / 180
+        // Centro em "pixels-mundo" do Mercator (y cresce pro sul, como imagem).
+        let cx = (center.longitude + 180) / 360 * n
+        let cy = (1 - asinh(tan(latRad)) / .pi) / 2 * n
+        // Metros de CHÃO por pixel-mundo nesta latitude (o cos(lat) desfaz a distorção
+        // do Mercator) — daí o bitmap sai com exatamente 1600m de largura real.
+        let res = 40_075_016.686 * cos(latRad) / n
+        let halfPx = (tileSpanMeters / 2) / res
+        let minX = Int(floor((cx - halfPx) / 256))
+        let maxX = Int(floor((cx + halfPx) / 256))
+        let minY = max(0, Int(floor((cy - halfPx) / 256)))
+        let maxY = min(worldTiles - 1, Int(floor((cy + halfPx) / 256)))
+
+        // Baixa (ou lê do disco) todos os tiles OSM necessários, em paralelo.
+        var images: [String: UIImage] = [:]
+        try await withThrowingTaskGroup(of: (String, UIImage).self) { group in
+            for tx in minX...maxX {
+                for ty in minY...maxY {
+                    let wrappedX = ((tx % worldTiles) + worldTiles) % worldTiles
+                    group.addTask {
+                        let image = try await fetchOSMTile(z: z, x: wrappedX, y: ty, session: session)
+                        return ("\(tx)_\(ty)", image)
+                    }
+                }
+            }
+            for try await (key, image) in group {
+                images[key] = image
+            }
+        }
+
+        let s = (tileSizePoints.width / 2) / halfPx // pixels de imagem por pixel-mundo
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let renderer = UIGraphicsImageRenderer(size: tileSizePoints, format: format)
+        let composed = renderer.image { ctx in
+            UIColor(white: 0.12, alpha: 1).setFill()
+            ctx.cgContext.fill(CGRect(origin: .zero, size: tileSizePoints))
+            for (key, image) in images {
+                let parts = key.split(separator: "_")
+                guard parts.count == 2, let tx = Int(parts[0]), let ty = Int(parts[1]) else { continue }
+                // +0.5px de sobreposição mata a linha fina entre tiles vizinhos.
+                image.draw(in: CGRect(
+                    x: (Double(tx) * 256 - (cx - halfPx)) * s,
+                    y: (Double(ty) * 256 - (cy - halfPx)) * s,
+                    width: 256 * s + 0.5,
+                    height: 256 * s + 0.5
+                ))
+            }
+        }
+        return Tile(
+            image: composed,
+            center: center,
+            centerPoint: CGPoint(x: tileSizePoints.width / 2, y: tileSizePoints.height / 2),
+            metersPerPoint: CGFloat(tileSpanMeters) / tileSizePoints.width,
+            sizePoints: tileSizePoints
+        )
+    }
+
+    private nonisolated static func fetchOSMTile(z: Int, x: Int, y: Int, session: URLSession) async throws -> UIImage {
+        let fileURL = diskCacheURL.appendingPathComponent("\(z)_\(x)_\(y).png")
+        if let data = try? Data(contentsOf: fileURL), let image = UIImage(data: data) {
+            return image
+        }
+        let urlString = tileURLTemplate
+            .replacingOccurrences(of: "{z}", with: String(z))
+            .replacingOccurrences(of: "{x}", with: String(x))
+            .replacingOccurrences(of: "{y}", with: String(y))
+        guard let url = URL(string: urlString) else { throw OSMError.badURL }
+        let (data, response) = try await session.data(from: url)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+              let image = UIImage(data: data) else { throw OSMError.badResponse }
+        try? data.write(to: fileURL, options: .atomic)
+        return image
+    }
+
+    /// Poda o cache em disco pelo teto (`maxDiskCacheBytes`), mais antigos primeiro —
+    /// fora da MainActor (I/O de listagem pode ser lento com milhares de arquivos).
+    private static func pruneDiskCache() {
+        let dir = diskCacheURL
+        let limit = maxDiskCacheBytes
+        Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            guard let files = try? fm.contentsOfDirectory(
+                at: dir, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey]
+            ) else { return }
+            var entries: [(url: URL, date: Date, size: Int64)] = []
+            var total: Int64 = 0
+            for file in files {
+                let values = try? file.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+                let size = Int64(values?.fileSize ?? 0)
+                total += size
+                entries.append((file, values?.contentModificationDate ?? .distantPast, size))
+            }
+            guard total > limit else { return }
+            for entry in entries.sorted(by: { $0.date < $1.date }) {
+                guard total > limit else { break }
+                try? fm.removeItem(at: entry.url)
+                total -= entry.size
+            }
         }
     }
 
@@ -394,8 +433,6 @@ final class MapSnapshotCache {
                 accumulated = 0
             }
         }
-        // Garante cobertura do destino (o último trecho pode não ter fechado o
-        // espaçamento) — mas sem duplicar um centro praticamente igual ao anterior.
         if let last = coords.last {
             let prev = centers[centers.count - 1]
             let d = CLLocation(latitude: prev.latitude, longitude: prev.longitude)
