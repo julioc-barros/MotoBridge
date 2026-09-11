@@ -9,13 +9,20 @@ import MotoBridgeProtocol
 /// a tela do painel É a tela do app: esta view é desenhada PRO PAINEL (1024×480 negociado,
 /// paisagem), não pra mão — o ReplayKit captura ela e o painel a exibe.
 ///
-/// POR QUE FORÇAR PAISAGEM (a reclamação "torto e apertado" do 19º teste): o
-/// `MirrorVideoPipeline` faz stretch simples do buffer capturado pra 1024×480 sem correção
-/// de aspecto (decisão documentada lá). Com o app em retrato, um buffer ~9:19.5 é esticado
-/// pra 2.13:1 — tudo fica achatado e "torto". Com o iPhone em paisagem, o buffer (~19.5:9 ≈
-/// 2.17:1) praticamente casa com os 2.13:1 do painel — distorção residual imperceptível.
-/// A rotação é forçada via `AppDelegate.orientationMask` + `requestGeometryUpdate` (iOS 16+)
-/// no onAppear/onDisappear — ver `MotoBridgeApp.swift`.
+/// PRÉ-DISTORÇÃO (entrada 23 — substitui a rotação forçada, que FALHOU em campo): nos
+/// testes 21 e 22 o `requestGeometryUpdate` foi recusado SEMPRE ("Requested: landscapeRight;
+/// Supported: portrait"), mesmo com a ordem corrigida (mask → setNeedsUpdate na cadeia toda
+/// → request) e retry de 400ms — o container do fullScreenCover avalia o pedido contra o
+/// conjunto antigo e não há como forçar no nosso stack. Solução que NÃO depende de rotação:
+/// o `MirrorVideoPipeline` faz stretch simples (por eixo, sem preservar aspecto) do buffer
+/// capturado pra 1024×480. Então renderizamos o layout do painel num canvas FIXO de
+/// 1024×480 e aplicamos `scaleEffect(x: telaW/1024, y: telaH/480)` pra encher a tela em
+/// retrato: a captura + stretch multiplica de volta por (1024/telaW, 480/telaH) e o painel
+/// recebe o canvas EXATO, paisagem perfeita, com o iPhone parado em retrato no bolso/suporte.
+/// (Na tela do celular a imagem aparece espremida de propósito — o "errado" no celular é o
+/// "certo" no painel. Rotacionar o conteúdo dentro do canvas NÃO funciona: o stretch é por
+/// eixo e não desfaz rotação.) O app fica travado em retrato sempre — `PanelOrientation`
+/// e a máscara dinâmica do AppDelegate foram removidos.
 ///
 /// Um toque em qualquer lugar sai do modo painel (sem encerrar a navegação) — requisito do
 /// plano: "um toque discreto sai do modo".
@@ -24,7 +31,33 @@ struct PanelView: View {
     /// Chamado no toque de saída — o dono do estado de apresentação é o ContentView.
     let onExit: () -> Void
 
+    /// Dimensões do canvas = defaults negociados no ReqConfigCapture (cmdType 16). Se o
+    /// painel um dia negociar outro tamanho, o stretch do pipeline continua compensando —
+    /// o que importa é o canvas casar com o alvo do stretch (1024×480 hoje, hardcoded nos
+    /// dois lugares).
+    private static let canvasWidth: CGFloat = 1024
+    private static let canvasHeight: CGFloat = 480
+
     var body: some View {
+        GeometryReader { geo in
+            panelCanvas
+                .frame(width: Self.canvasWidth, height: Self.canvasHeight)
+                .scaleEffect(
+                    x: geo.size.width / Self.canvasWidth,
+                    y: geo.size.height / Self.canvasHeight,
+                    anchor: .topLeading
+                )
+        }
+        .ignoresSafeArea()
+        .background(Color.black)
+        .statusBarHidden(true)
+        .persistentSystemOverlays(.hidden)
+        .contentShape(Rectangle())
+        .onTapGesture { onExit() }
+    }
+
+    /// O layout "de verdade" do painel, desenhado em 1024×480 (ver comentário do arquivo).
+    private var panelCanvas: some View {
         HStack(spacing: 0) {
             sidebar
                 .frame(width: 230)
@@ -34,15 +67,8 @@ struct PanelView: View {
                 route: navigation.route,
                 location: navigation.lastLocation
             )
-            .ignoresSafeArea()
         }
         .background(Color.black)
-        .statusBarHidden(true)
-        .persistentSystemOverlays(.hidden)
-        .contentShape(Rectangle())
-        .onTapGesture { onExit() }
-        .onAppear { PanelOrientation.enterLandscape() }
-        .onDisappear { PanelOrientation.exitToPortrait() }
     }
 
     /// Barra lateral fixa: manobra, distância até ela, instrução, e embaixo ETA/restante/
@@ -145,65 +171,6 @@ struct PanelView: View {
             return "\(minutes / 60)h\(String(format: "%02d", minutes % 60))"
         }
         return "\(minutes) min"
-    }
-}
-
-// MARK: - Rotação forçada (paisagem no modo painel)
-
-/// Helpers de orientação — dependem do `AppDelegate.orientationMask` (ver
-/// `MotoBridgeApp.swift`) pro iOS aceitar a mudança, e do `requestGeometryUpdate` (iOS 16+)
-/// pra aplicá-la imediatamente sem esperar o usuário girar o aparelho.
-///
-/// HISTÓRICO (21º teste — "a maioria das vezes ele envia de forma vertical"): a versão
-/// anterior chamava `requestGeometryUpdate` ANTES de `setNeedsUpdateOfSupportedInterfaceOrientations`,
-/// então o sistema avaliava o pedido com o conjunto de orientações ANTIGO ainda em vigor e
-/// recusava — o log de campo capturou exatamente isso: "Requested: landscapeRight;
-/// Supported: portrait". E só cutucava o rootViewController: o PanelView vive num
-/// fullScreenCover, cujo VC apresentado também precisa do `setNeedsUpdate...`. Ordem
-/// corrigida (mask → setNeedsUpdate na cadeia inteira → requestGeometryUpdate) + uma
-/// re-tentativa 400ms depois caso o sistema ainda recuse na primeira (transição do
-/// fullScreenCover em andamento).
-@MainActor
-enum PanelOrientation {
-    static func enterLandscape() {
-        AppDelegate.orientationMask = .landscapeRight
-        apply(.landscapeRight, retryOnFailure: true)
-    }
-
-    static func exitToPortrait() {
-        AppDelegate.orientationMask = .portrait
-        apply(.portrait, retryOnFailure: true)
-    }
-
-    private static func apply(_ mask: UIInterfaceOrientationMask, retryOnFailure: Bool) {
-        guard let scene = UIApplication.shared.connectedScenes
-            .compactMap({ $0 as? UIWindowScene }).first else { return }
-
-        // 1º: avisar TODA a cadeia de VCs (root + apresentados — o fullScreenCover do modo
-        // painel é um presentedViewController) que o conjunto suportado mudou. Precisa vir
-        // ANTES do requestGeometryUpdate, senão o pedido é avaliado contra o conjunto velho.
-        var vc = scene.keyWindow?.rootViewController
-        while let current = vc {
-            current.setNeedsUpdateOfSupportedInterfaceOrientations()
-            vc = current.presentedViewController
-        }
-
-        // 2º: pedir a rotação imediata.
-        scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { error in
-            FrameLogger.shared.logEvent("PanelView: requestGeometryUpdate falhou — \(error.localizedDescription)")
-            guard retryOnFailure else { return }
-            // Falha típica: onAppear dispara no meio da transição do fullScreenCover e o
-            // sistema ainda não reavaliou o conjunto suportado. Re-tenta uma vez, sem novo
-            // retry (evita loop se a orientação for recusada por outro motivo).
-            Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 400_000_000)
-                // Só re-tenta se a máscara pedida ainda é a vigente (o usuário pode já
-                // ter saído do modo painel nesse meio tempo).
-                guard AppDelegate.orientationMask == mask else { return }
-                FrameLogger.shared.logEvent("PanelView: re-tentando requestGeometryUpdate (\(mask == .portrait ? "portrait" : "landscape"))")
-                apply(mask, retryOnFailure: false)
-            }
-        }
     }
 }
 

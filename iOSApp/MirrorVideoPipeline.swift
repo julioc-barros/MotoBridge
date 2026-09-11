@@ -295,13 +295,28 @@ final class MirrorVideoPipeline {
                     self.isRunning = false
                     self.captureConfirmedStarted = false
                     // Retry só no fluxo de reinício pós-background (ver
-                    // `foregroundRestartRetriesRemaining`): a falha típica é o stopCapture
-                    // anterior ainda não ter terminado no OS ("iniciar uma gravação durante
-                    // um estado de gravação") — mais 1s costuma resolver.
+                    // `foregroundRestartRetriesRemaining`): a falha típica é o estado de
+                    // gravação do OS preso ("iniciar uma gravação durante um estado de
+                    // gravação"). ENTRADA 23 (22º teste): esperar 1s NÃO bastou — as 3
+                    // tentativas falharam iguais (o stopCapture do stop() nunca completou
+                    // limpo após o lock; 10s depois o OS ainda respondia contraditório —
+                    // "não estava em estado de gravação" pro stop, "durante um estado de
+                    // gravação" pro start). Antes de cada retry, manda um stopCapture
+                    // best-effort pra destravar o estado no OS — erro aqui é esperado e
+                    // inofensivo quando o OS já não gravava de verdade.
                     if self.foregroundRestartRetriesRemaining > 0 {
                         self.foregroundRestartRetriesRemaining -= 1
                         let attempt = Self.foregroundRestartMaxRetries - self.foregroundRestartRetriesRemaining
                         FrameLogger.shared.logEvent("MirrorVideoPipeline: re-tentando startCapture em 1s (tentativa \(attempt)/\(Self.foregroundRestartMaxRetries) do reinício pós-background)")
+                        self.recorder.stopCapture { stopError in
+                            Task { @MainActor in
+                                if let stopError {
+                                    FrameLogger.shared.logEvent("MirrorVideoPipeline: stopCapture pré-retry — \(stopError.localizedDescription) (esperado se o OS já não gravava)")
+                                } else {
+                                    FrameLogger.shared.logEvent("MirrorVideoPipeline: stopCapture pré-retry OK — estado de gravação preso no OS foi destravado")
+                                }
+                            }
+                        }
                         let width = self.targetWidth
                         let height = self.targetHeight
                         let fps = self.targetFPS
@@ -388,13 +403,21 @@ final class MirrorVideoPipeline {
     // NavigationManager.handleDidEnterBackground()/handleWillEnterForeground().
 
     /// Chamado quando o app vai pra background com navegação ativa e o mirror já estava
-    /// capturando de verdade (ver `NavigationManager.handleDidEnterBackground()`). Não
-    /// reinicia nem para nada aqui — só sinaliza que `feedSyntheticFrame` pode codificar.
+    /// capturando de verdade (ver `NavigationManager.handleDidEnterBackground()`).
     /// Idempotente.
+    ///
+    /// ENTRADA 23 (resposta do spike da Fase 2, 22º teste): em background o encoder de
+    /// HARDWARE recusa TODO frame com kVTInvalidSessionErr (-12903) — o render CPU do
+    /// `MapFrameSource` funcionou (1-6ms/frame) mas nenhum frame saiu do encoder, o painel
+    /// starvou em ~5s e derrubou a sessão (tela de QR). Plano B do plano de features:
+    /// recriar o VTCompressionSession pedindo encoder de SOFTWARE, que o iOS permite em
+    /// background. Volta pro hardware no `exitSyntheticMode()` (e o stop()/start() do
+    /// `handleForeground()` recriaria de qualquer forma).
     func enterSyntheticMode() {
         guard isRunning, !usingSyntheticSource else { return }
         usingSyntheticSource = true
         FrameLogger.shared.logEvent("MirrorVideoPipeline: entrando em modo sintético (mapa) — app em background com navegação ativa")
+        rebuildCompressionSession(softwareEncoder: true)
     }
 
     /// Idempotente — seguro chamar mesmo se nunca tiver entrado em modo sintético.
@@ -402,6 +425,26 @@ final class MirrorVideoPipeline {
         guard usingSyntheticSource else { return }
         usingSyntheticSource = false
         FrameLogger.shared.logEvent("MirrorVideoPipeline: saindo do modo sintético (mapa)")
+        // Volta pro encoder de hardware (mais eficiente pros ~20fps do ReplayKit). Na
+        // volta do background isso é redundante com o stop()/start() do handleForeground()
+        // (didBecomeActive vem depois do willEnterForeground), mas é barato e cobre
+        // qualquer caminho em que só o exit aconteça.
+        if isRunning {
+            rebuildCompressionSession(softwareEncoder: false)
+        }
+    }
+
+    /// Recria o VTCompressionSession no meio de uma sessão de mirror ativa (troca
+    /// hardware ↔ software, entrada 23). Encoder novo = SPS/PPS potencialmente diferentes
+    /// e nenhum frame de referência válido — zera o cache de parameter sets, esvazia a
+    /// fila e força IDR no próximo encode (o `handleEncodedSample` re-embute SPS+PPS
+    /// novos antes do keyframe, que é como o painel espera receber mudança de codec).
+    private func rebuildCompressionSession(softwareEncoder: Bool) {
+        setUpCompressionSession(softwareEncoder: softwareEncoder)
+        cachedParameterSets = nil
+        pendingFrames.removeAll()
+        hasDeliverableKeyframe = false
+        forceKeyframeOnNextEncode = true
     }
 
     /// Alimenta um frame sintético (desenhado 100% em CPU pelo `MapFrameSource`, Fase 2
@@ -483,11 +526,18 @@ final class MirrorVideoPipeline {
             sourceFrameRefcon: nil,
             infoFlagsOut: &flags
         )
-        // Spike da Fase 2: encoder de hardware recusando em background apareceria AQUI
-        // (ex.: kVTInvalidSessionErr = -12903) ou no callback. Log em toda ocorrência —
-        // cadência máxima 1/s no modo sintético, não inunda o ring buffer.
+        // Entrada 23: spike respondido — o 22º teste logou -12903 aqui em TODO frame de
+        // background (encoder de hardware invalidado). Agora o modo sintético entra com
+        // encoder de software (ver `enterSyntheticMode()`); se MESMO ASSIM a sessão for
+        // invalidada (ex.: race na transição, ou iOS < 17.4), recria na hora — a cadência
+        // é 1fps, então o custo de recriar por frame no pior caso é aceitável e
+        // auto-recupera assim que o OS deixar.
         if status != noErr {
-            FrameLogger.shared.logEvent("MirrorVideoPipeline: VTCompressionSessionEncodeFrame (sintético) falhou — status=\(status). Se em background: possível restrição do encoder de hardware (spike Fase 2, ver plano)")
+            FrameLogger.shared.logEvent("MirrorVideoPipeline: VTCompressionSessionEncodeFrame (sintético) falhou — status=\(status)")
+            if status == kVTInvalidSessionErr {
+                FrameLogger.shared.logEvent("MirrorVideoPipeline: sessão de encode inválida no modo sintético — recriando com encoder de software")
+                rebuildCompressionSession(softwareEncoder: true)
+            }
         }
     }
 
@@ -502,10 +552,27 @@ final class MirrorVideoPipeline {
 
     // MARK: - VTCompressionSession
 
-    private func setUpCompressionSession() {
+    /// `softwareEncoder: true` = modo sintético/background (entrada 23): pede
+    /// explicitamente um encoder NÃO acelerado por hardware — os de hardware são
+    /// invalidados pelo iOS quando o app sai de foreground (o -12903 do 22º teste). A
+    /// chave `kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder` só
+    /// existe no iOS 17.4+; abaixo disso segue com o default e loga (vai falhar em
+    /// background como no 22º teste, mas com a evidência certa no log).
+    private func setUpCompressionSession(softwareEncoder: Bool = false) {
         if let session = compressionSession {
             VTCompressionSessionInvalidate(session)
             compressionSession = nil
+        }
+
+        var encoderSpec: CFDictionary?
+        if softwareEncoder {
+            if #available(iOS 17.4, *) {
+                encoderSpec = [
+                    kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: kCFBooleanFalse as Any
+                ] as CFDictionary
+            } else {
+                FrameLogger.shared.logEvent("MirrorVideoPipeline: iOS < 17.4 — sem chave pra pedir encoder de software; seguindo com o default (encode em background deve falhar com -12903)")
+            }
         }
 
         let refcon = Unmanaged.passUnretained(self).toOpaque()
@@ -515,7 +582,7 @@ final class MirrorVideoPipeline {
             width: Int32(targetWidth),
             height: Int32(targetHeight),
             codecType: kCMVideoCodecType_H264,
-            encoderSpecification: nil,
+            encoderSpecification: encoderSpec,
             imageBufferAttributes: nil,
             compressedDataAllocator: nil,
             outputCallback: mirrorVideoCompressionOutputCallback,
@@ -523,8 +590,11 @@ final class MirrorVideoPipeline {
             compressionSessionOut: &session
         )
         guard status == noErr, let compressionSession = session else {
-            FrameLogger.shared.logEvent("MirrorVideoPipeline: VTCompressionSessionCreate falhou (status=\(status))")
+            FrameLogger.shared.logEvent("MirrorVideoPipeline: VTCompressionSessionCreate falhou (status=\(status), software=\(softwareEncoder))")
             return
+        }
+        if softwareEncoder {
+            FrameLogger.shared.logEvent("MirrorVideoPipeline: VTCompressionSession recriado com encoder de SOFTWARE (modo sintético/background)")
         }
 
         _ = VTSessionSetProperty(compressionSession, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)

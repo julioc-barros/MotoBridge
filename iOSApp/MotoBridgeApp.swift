@@ -1,17 +1,17 @@
 import SwiftUI
 import UIKit
 
-/// Existe por UM motivo: orientação dinâmica pro modo painel (Fase 1/PanelView). O
-/// `supportedInterfaceOrientationsFor` é a única forma de um app SwiftUI mudar as
-/// orientações permitidas em runtime — as abas normais ficam travadas em retrato
-/// (foram desenhadas pra mão) e a PanelView troca a máscara pra paisagem no
-/// onAppear/onDisappear (ver `PanelOrientation` em PanelView.swift).
+/// Existe por UM motivo: travar o app INTEIRO em retrato. Entrada 23: a máscara dinâmica
+/// (retrato ↔ paisagem pro modo painel) foi removida — a rotação forçada via
+/// `requestGeometryUpdate` falhou em campo nos testes 21 e 22 (o container do
+/// fullScreenCover avalia o pedido contra o conjunto antigo e recusa SEMPRE, mesmo com a
+/// ordem corrigida + retry). O modo painel agora renderiza PRÉ-DISTORCIDO em retrato (ver
+/// PanelView.swift) — o app nunca precisa girar, e retrato fixo é justamente a premissa
+/// da pré-distorção (garante que o buffer capturado é sempre o retrato esperado).
 final class AppDelegate: NSObject, UIApplicationDelegate {
-    static var orientationMask: UIInterfaceOrientationMask = .portrait
-
     func application(_ application: UIApplication,
                      supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
-        Self.orientationMask
+        .portrait
     }
 }
 
