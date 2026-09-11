@@ -59,11 +59,16 @@ public final class NavigationManager: NSObject, ObservableObject {
         return course
     }
 
+    /// `@Published` desde 2026-09-11 (Fase 1/PanelView): a câmera do mapa da PanelView
+    /// precisa seguir a posição em tempo real (~1Hz do GPS), e antes disso a UI só era
+    /// notificada a cada 3s via `lastSentInfo` (tick do envio BLE). Continua `private(set)`:
+    /// só o delegate de localização escreve aqui.
+    @Published public private(set) var lastLocation: CLLocation?
+
     private let locationManager = CLLocationManager()
     private weak var bleManager: BLEManager?
     private var steps: [MKRoute.Step] = []
     private var updateTimer: Timer?
-    private var lastLocation: CLLocation?
 
     /// Distância (m) até o ponto da próxima manobra abaixo da qual avançamos pro próximo step.
     private let stepAdvanceThreshold: CLLocationDistance = 25

@@ -8,12 +8,19 @@ struct ContentView: View {
     @EnvironmentObject private var navigation: NavigationManager
     @EnvironmentObject private var telemetry: TelemetryStore
 
+    /// Modo painel (Fase 1/PanelView): entra SOZINHO quando uma navegação começa (fluxo do
+    /// plano: buscar destino → PanelView → ReplayKit captura → painel mostra) e sai com um
+    /// toque na própria PanelView (sem encerrar a navegação — dá pra voltar pelo botão da
+    /// aba Navegação). `fullScreenCover` em vez de `sheet`: precisa cobrir 100% da tela,
+    /// porque a tela INTEIRA é o que o painel espelha.
+    @State private var showPanelView = false
+
     var body: some View {
         TabView {
             ConnectionTab()
                 .tabItem { Label("Conexão", systemImage: "antenna.radiowaves.left.and.right") }
 
-            NavigationTab()
+            NavigationTab(showPanelView: $showPanelView)
                 .tabItem { Label("Navegação", systemImage: "location.north.line") }
 
             TelemetryTab()
@@ -24,6 +31,23 @@ struct ContentView: View {
         }
         .onAppear {
             navigation.requestAuthorization()
+        }
+        .onChange(of: navigation.state) { newState in
+            switch newState {
+            case .navigating:
+                showPanelView = true
+            case .idle, .arrived, .error:
+                showPanelView = false
+            default:
+                break
+            }
+        }
+        .fullScreenCover(isPresented: $showPanelView) {
+            PanelView(onExit: { showPanelView = false })
+                // Repassado explicitamente: a propagação de environmentObject pra
+                // sheets/covers tem histórico de falhas em versões do SwiftUI — e sem
+                // ele a PanelView crasharia no primeiro acesso.
+                .environmentObject(navigation)
         }
     }
 }
@@ -127,6 +151,7 @@ private struct ConnectionTab: View {
 private struct NavigationTab: View {
     @EnvironmentObject private var navigation: NavigationManager
     @EnvironmentObject private var ble: BLEManager
+    @Binding var showPanelView: Bool
     @State private var query: String = ""
     @State private var results: [MKMapItem] = []
     @State private var searchTask: Task<Void, Never>?
@@ -212,6 +237,17 @@ private struct NavigationTab: View {
                 Text("Erro: \(message)").foregroundStyle(.red)
             default:
                 EmptyView()
+            }
+
+            if navigation.state == .navigating {
+                Button {
+                    showPanelView = true
+                } label: {
+                    Label("Mostrar no painel", systemImage: "map.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .padding(.horizontal)
             }
 
             Button(role: .destructive) {

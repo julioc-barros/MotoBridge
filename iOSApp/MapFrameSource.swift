@@ -43,6 +43,28 @@ final class MapFrameSource {
     private var isRunning = false
     private var snapshotInFlight = false
 
+    // MARK: - Instrumentação (19º teste de campo, 2026-09-11)
+    // O modo sintético rodou por ~8s em background e NÃO entregou NENHUM frame (83 pedidos
+    // do painel, 83 "sem frame") — e sem nenhuma linha de log explicando por quê: todos os
+    // caminhos de saída silenciosa de `takeSnapshot()` eram mudos. Suspeito principal: o
+    // `MKMapSnapshotter` renderiza via GPU/Metal, e o iOS restringe GPU em background — o
+    // snapshot pode nunca completar (nem sucesso nem erro), deixando `snapshotInFlight`
+    // travado em `true` pra sempre e todos os ticks seguintes retornando mudos. As três
+    // adições abaixo transformam esse silêncio em evidência de log pro próximo teste:
+    // (a) log do MOTIVO de cada skip (só quando o motivo muda, sem spam), (b) timeout de
+    // 5s destravando `snapshotInFlight` pendurado, (c) log do 1º frame entregue + a cada 10.
+    private var snapshotStartedAt: Date?
+    private static let snapshotStuckTimeout: TimeInterval = 5.0
+    private var lastSkipReason: String?
+    private var framesFed = 0
+
+    /// Loga um motivo de skip só quando ele MUDA (evita 1 linha/s de spam no ring buffer).
+    private func logSkip(_ reason: String) {
+        guard reason != lastSkipReason else { return }
+        lastSkipReason = reason
+        FrameLogger.shared.logEvent("MapFrameSource: pulando snapshot — \(reason)")
+    }
+
     private init() {}
 
     /// Injeta a referência ao `NavigationManager` — chamado uma vez em
@@ -73,7 +95,11 @@ final class MapFrameSource {
         isRunning = false
         timer?.cancel()
         timer = nil
-        FrameLogger.shared.logEvent("MapFrameSource: parado")
+        FrameLogger.shared.logEvent("MapFrameSource: parado (\(framesFed) frames sintéticos entregues nesta ativação)")
+        framesFed = 0
+        lastSkipReason = nil
+        snapshotInFlight = false
+        snapshotStartedAt = nil
     }
 
     private func scheduleNext() {
@@ -96,17 +122,30 @@ final class MapFrameSource {
     }
 
     private func takeSnapshot() {
-        guard !snapshotInFlight, isRunning,
-              let navigation, navigation.state == .navigating,
-              let coordinate = navigation.currentCoordinate else {
-            return
+        // Destrava um snapshot "pendurado" (completion do MKMapSnapshotter nunca chamada —
+        // ver bloco de instrumentação no topo): sem isso, um único snapshot que nunca
+        // completa em background silencia o fallback inteiro pra sempre.
+        if snapshotInFlight, let startedAt = snapshotStartedAt,
+           Date().timeIntervalSince(startedAt) > Self.snapshotStuckTimeout {
+            FrameLogger.shared.logEvent("MapFrameSource: snapshot pendurado há \(Int(Date().timeIntervalSince(startedAt)))s sem completar (nem sucesso nem erro) — destravando e tentando de novo. Se isso se repetir em background, é a restrição de GPU/Metal do iOS (ver Fase 2 do plano)")
+            snapshotInFlight = false
+            snapshotStartedAt = nil
         }
+        guard !snapshotInFlight else { logSkip("snapshot anterior ainda em andamento"); return }
+        guard isRunning else { return }
+        guard let navigation else { logSkip("NavigationManager não configurado"); return }
+        guard navigation.state == .navigating else { logSkip("navegação não está ativa (state=\(navigation.state))"); return }
+        guard let coordinate = navigation.currentCoordinate else { logSkip("sem coordenada atual (GPS ainda não entregou posição)"); return }
+        lastSkipReason = nil
         snapshotInFlight = true
+        snapshotStartedAt = Date()
 
         let width = MirrorVideoPipeline.shared.currentTargetWidth
         let height = MirrorVideoPipeline.shared.currentTargetHeight
         guard width > 0, height > 0 else {
             snapshotInFlight = false
+            snapshotStartedAt = nil
+            logSkip("pipeline sem dimensões alvo (width=\(width), height=\(height))")
             return
         }
         let size = CGSize(width: CGFloat(width), height: CGFloat(height))
@@ -132,6 +171,7 @@ final class MapFrameSource {
             Task { @MainActor in
                 guard let self else { return }
                 self.snapshotInFlight = false
+                self.snapshotStartedAt = nil
                 guard self.isRunning else { return }
                 guard let snapshot, error == nil else {
                     if let error {
@@ -141,6 +181,10 @@ final class MapFrameSource {
                 }
                 let composed = Self.composeFrame(snapshot: snapshot, size: size, info: info)
                 MirrorVideoPipeline.shared.feedSyntheticFrame(composed)
+                self.framesFed += 1
+                if self.framesFed == 1 || self.framesFed % 10 == 0 {
+                    FrameLogger.shared.logEvent("MapFrameSource: frame sintético nº \(self.framesFed) entregue ao pipeline")
+                }
             }
         }
     }

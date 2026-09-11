@@ -185,22 +185,17 @@ public final class MirrorStreamListener {
     private var recvBuffers: [ObjectIdentifier: Data] = [:]
     private var started = false
 
-    /// 2026-09-11: EXPERIMENTAL, não confirmado contra o app oficial (sem captura de
-    /// referência ainda — decisão consciente do usuário de testar direto na moto em vez de
-    /// esperar uma nova captura). Achado do 18º teste de campo: o canal Pxc:10922 troca o
-    /// handshake inicial (hello 65536/131072 + CLIENT_INFO) e depois fica TOTALMENTE mudo
-    /// dos dois lados por ~15s — aí o painel derruba a sessão inteira (as 3 portas juntas),
-    /// forçando um re-convite completo (novo cmd82/83 + identity-check) que reseta a tela do
-    /// painel pra QR code. Hipótese: o painel espera algum sinal periódico de "ainda tô aqui"
-    /// nesse canal que nunca mandamos (somos puramente reativos lá — só respondemos ao que o
-    /// painel manda). Mitigação: reenviar periodicamente o mesmo `ack hello Pxc` (type=65537)
-    /// que já mandamos uma vez com sucesso no handshake, numa cadência bem abaixo dos ~15s
-    /// observados, só na conexão do canal Pxc. RISCO CONHECIDO: é a primeira vez que mandamos
-    /// alguma coisa nesse canal sem o painel ter pedido — se o painel tratar isso como
-    /// violação de protocolo em vez de ignorar/aceitar, pode piorar em vez de ajudar. Primeiro
-    /// suspeito a reverter se o próximo teste piorar.
-    private static let pxcHeartbeatInterval: TimeInterval = 5.0
-    private var pxcHeartbeatTimers: [ObjectIdentifier: DispatchSourceTimer] = [:]
+    /// Contador de frames `type=0x80000010` (RLY "unsupported" do PAINEL) recebidos no Pxc —
+    /// usado só pra AMOSTRAR o log (19º teste de campo: 2184 linhas desse cmd em loop).
+    /// Ver o guard dedicado em `handleCmdBaseHead` pro porquê de não responder a ele.
+    private var pxcUnsupportedEchoCount = 0
+
+    // NOTA (2026-09-11): o heartbeat EXPERIMENTAL do Pxc (entrada (17) do changelog —
+    // reenvio do ack hello type=65537 a cada 5s) foi REVERTIDO. O 19º teste de campo
+    // validou que a causa real do ciclo QR↔vídeo era o error 60 (entrada (18)), não a
+    // falta de sinal periódico no Pxc — e o painel respondia a cada ack não solicitado
+    // com um "unsupported" (0x80000010), que era um dos gatilhos prováveis do loop de
+    // 2184 linhas visto no log. Ver entrada (20) do ESTADO_DO_PROJETO.md.
 
     /// 2026-09-11 — reconexão limpa sem refazer o handshake inteiro. O device info do
     /// painel anuncia `supportMirrorReconnect:true` (MotoBridge_ECP_Handoff.md seção 8):
@@ -258,8 +253,7 @@ public final class MirrorStreamListener {
         connections.removeAll()
         connectionPorts.removeAll()
         recvBuffers.removeAll()
-        for (_, timer) in pxcHeartbeatTimers { timer.cancel() }
-        pxcHeartbeatTimers.removeAll()
+        pxcUnsupportedEchoCount = 0
         reconnectGraceTimer?.cancel()
         reconnectGraceTimer = nil
         FrameLogger.shared.logEvent("MirrorStreamListener: portas fechadas")
@@ -332,14 +326,12 @@ public final class MirrorStreamListener {
                     self?.connections.removeValue(forKey: id)
                     self?.connectionPorts.removeValue(forKey: id)
                     self?.recvBuffers.removeValue(forKey: id)
-                    self?.stopPxcHeartbeat(id: id)
                     self?.handleConnectionLost(channel: channel)
                 case .cancelled:
                     FrameLogger.shared.logEvent("MirrorStream[\(channel.label):\(channel.port)]: conexão encerrada")
                     self?.connections.removeValue(forKey: id)
                     self?.connectionPorts.removeValue(forKey: id)
                     self?.recvBuffers.removeValue(forKey: id)
-                    self?.stopPxcHeartbeat(id: id)
                 default:
                     break
                 }
@@ -347,36 +339,6 @@ public final class MirrorStreamListener {
         }
         connection.start(queue: Self.networkQueue)
         receive(on: connection, channel: channel)
-        if channel.port == 10922 {
-            startPxcHeartbeat(on: connection, channel: channel, id: id)
-        }
-    }
-
-    /// Ver comentário em `pxcHeartbeatTimers` (EXPERIMENTAL, 18º teste de campo). Reenvia o
-    /// mesmo `ack hello Pxc` (type=65537) periodicamente, numa cadência bem abaixo dos ~15s de
-    /// silêncio observados antes do painel derrubar a sessão inteira.
-    private func startPxcHeartbeat(on connection: NWConnection, channel: Channel, id: ObjectIdentifier) {
-        pxcHeartbeatTimers[id]?.cancel()
-        let timer = DispatchSource.makeTimerSource(queue: Self.networkQueue)
-        timer.schedule(deadline: .now() + Self.pxcHeartbeatInterval, repeating: Self.pxcHeartbeatInterval)
-        timer.setEventHandler { [weak self] in
-            Task { @MainActor in
-                guard let self, self.connections[id] != nil else { return }
-                // reserved=0 de propósito (não é oversight): esse ack normalmente ecoa o
-                // `reserved` do hello recebido (ver comentário de `CmdBaseHead`), mas aqui não
-                // existe request original pra ecoar — 0 é o único valor já observado nesse
-                // campo, então é o chute mais seguro disponível.
-                let ackData = CmdBaseHead.build(type: Self.pxcHelloType &+ 1, body: Data(), reserved: 0)
-                self.send(ackData, on: connection, channel: channel, note: "heartbeat Pxc experimental (ack hello não solicitado, ver 18º teste)")
-            }
-        }
-        timer.resume()
-        pxcHeartbeatTimers[id] = timer
-    }
-
-    private func stopPxcHeartbeat(id: ObjectIdentifier) {
-        pxcHeartbeatTimers[id]?.cancel()
-        pxcHeartbeatTimers.removeValue(forKey: id)
     }
 
     /// Chamado quando o keepalive TCP (ver comentário em `startListener`) detecta que uma
@@ -530,7 +492,25 @@ public final class MirrorStreamListener {
 
     // MARK: - Porta 10922 (Pxc) — CmdBaseHead
 
+    /// Type do RLY "unsupported" (`0x80000010` = 2147483664) — o MESMO que nós mandamos em
+    /// `unsupportedCmdBaseHeadReply`. O painel também usa esse type pra dizer "não conheço o
+    /// que você mandou". 19º teste de campo (2026-09-11): 2184 linhas dele em loop — o painel
+    /// respondia "unsupported" (provavelmente ao heartbeat experimental da entrada (17), já
+    /// revertido), e nós, por ele ser PAR, respondíamos "unsupported" de volta → ping-pongue
+    /// infinito de unsupported↔unsupported. Ver o guard em `handleCmdBaseHead`.
+    private static let unsupportedReplyType: UInt32 = 0x80000010
+
     private func logAndHandleCmdBaseHead(_ header: CmdBaseHead, body: Data, on connection: NWConnection, channel: Channel) {
+        // Log AMOSTRADO pro RLY unsupported do painel (1ª ocorrência + a cada 100) — no 19º
+        // teste esse cmd sozinho gerou 2184 linhas e inundou o ring buffer de 4000 entradas.
+        if header.type == Self.unsupportedReplyType {
+            pxcUnsupportedEchoCount += 1
+            if pxcUnsupportedEchoCount == 1 || pxcUnsupportedEchoCount % 100 == 0 {
+                FrameLogger.shared.logEvent("MirrorStream[\(channel.label):\(channel.port)] RX CmdBaseHead type=\(header.type) (RLY unsupported do painel) — ocorrência nº \(pxcUnsupportedEchoCount) (log amostrado 1/100)")
+            }
+            handleCmdBaseHead(header, body: body, on: connection, channel: channel)
+            return
+        }
         let bodyDesc = body.isEmpty ? "" : ": \(Self.describePayload(body))"
         let validity = header.isValid ? "" : " [checksum INVÁLIDO — respondendo mesmo assim se reconhecido]"
         FrameLogger.shared.logEvent("MirrorStream[\(channel.label):\(channel.port)] RX CmdBaseHead type=\(header.type) length=\(header.length) checksum=\(header.checksum)\(validity)\(bodyDesc)")
@@ -555,6 +535,12 @@ public final class MirrorStreamListener {
             let newType = header.type &+ 1
             let replyData = CmdBaseHead.build(type: newType, body: replyBody, reserved: 0)
             send(replyData, on: connection, channel: channel, note: "reply ECP_C2P_CLIENT_INFO (type=\(newType))")
+
+        case Self.unsupportedReplyType:
+            // RLY "unsupported" vindo do PAINEL — é uma RESPOSTA, não um request. Responder
+            // "unsupported" a ele (como o caso PAR genérico abaixo faria) cria o ping-pongue
+            // infinito visto no 19º teste (2184 linhas). Só absorve, sem responder.
+            break
 
         default:
             if header.type % 2 == 0 {
