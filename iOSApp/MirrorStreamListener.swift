@@ -185,6 +185,45 @@ public final class MirrorStreamListener {
     private var recvBuffers: [ObjectIdentifier: Data] = [:]
     private var started = false
 
+    /// 2026-09-11: EXPERIMENTAL, não confirmado contra o app oficial (sem captura de
+    /// referência ainda — decisão consciente do usuário de testar direto na moto em vez de
+    /// esperar uma nova captura). Achado do 18º teste de campo: o canal Pxc:10922 troca o
+    /// handshake inicial (hello 65536/131072 + CLIENT_INFO) e depois fica TOTALMENTE mudo
+    /// dos dois lados por ~15s — aí o painel derruba a sessão inteira (as 3 portas juntas),
+    /// forçando um re-convite completo (novo cmd82/83 + identity-check) que reseta a tela do
+    /// painel pra QR code. Hipótese: o painel espera algum sinal periódico de "ainda tô aqui"
+    /// nesse canal que nunca mandamos (somos puramente reativos lá — só respondemos ao que o
+    /// painel manda). Mitigação: reenviar periodicamente o mesmo `ack hello Pxc` (type=65537)
+    /// que já mandamos uma vez com sucesso no handshake, numa cadência bem abaixo dos ~15s
+    /// observados, só na conexão do canal Pxc. RISCO CONHECIDO: é a primeira vez que mandamos
+    /// alguma coisa nesse canal sem o painel ter pedido — se o painel tratar isso como
+    /// violação de protocolo em vez de ignorar/aceitar, pode piorar em vez de ajudar. Primeiro
+    /// suspeito a reverter se o próximo teste piorar.
+    private static let pxcHeartbeatInterval: TimeInterval = 5.0
+    private var pxcHeartbeatTimers: [ObjectIdentifier: DispatchSourceTimer] = [:]
+
+    /// 2026-09-11 — reconexão limpa sem refazer o handshake inteiro. O device info do
+    /// painel anuncia `supportMirrorReconnect:true` (MotoBridge_ECP_Handoff.md seção 8):
+    /// quando uma conexão de mirror cai, o painel é capaz de reconectar SOZINHO nos
+    /// nossos listeners (que continuam abertos), sem precisar de um novo "convite"
+    /// completo (cmd82/83 + identity-check na 10930 — que reseta a tela do painel pro QR
+    /// code). Antes, qualquer `.failed` disparava o re-convite na hora. Agora: ao cair
+    /// uma conexão com o pipeline ainda ativo, abrimos uma janela de graça; quando ela
+    /// expira, olhamos quais portas estão vivas (`connectionPorts`): se as 3 portas de
+    /// mirror estão conectadas de novo, o painel se recuperou sozinho e o re-convite é
+    /// dispensado (a tela do painel nem pisca). Reconexão PARCIAL (ex.: só a 10922
+    /// voltou) NÃO dispensa a rede de segurança — o re-convite completo dispara mesmo
+    /// assim (apontado na revisão independente: cancelar a janela no primeiro accept
+    /// deixava o vídeo congelado sem recuperação nesse cenário). O
+    /// `reconnectMirrorBridge()` continua com o debounce de 5s dele intacto.
+    private static let mirrorReconnectGrace: TimeInterval = 4.0
+    private var reconnectGraceTimer: DispatchSourceTimer?
+    /// Porta de cada conexão aceita ainda viva — mantido em `accept` e limpo junto com
+    /// `connections` (`.failed`/`.cancelled`/`stop()`). Usado só pela janela de graça
+    /// acima pra saber se as 3 portas de mirror estão conectadas.
+    private var connectionPorts: [ObjectIdentifier: UInt16] = [:]
+    private static let requiredMirrorPorts: Set<UInt16> = [10920, 10921, 10922]
+
     /// Parâmetros negociados no `ReqConfigCapture` (cmdType=16, 10921) — usados pra ligar o
     /// `MirrorVideoPipeline` quando `cmdType=112` chega. Defaults são um chute seguro caso
     /// por algum motivo a 112 chegue antes da 16 (não deveria, mas não custa proteger).
@@ -217,29 +256,35 @@ public final class MirrorStreamListener {
         listeners.removeAll()
         for (_, conn) in connections { conn.cancel() }
         connections.removeAll()
+        connectionPorts.removeAll()
         recvBuffers.removeAll()
+        for (_, timer) in pxcHeartbeatTimers { timer.cancel() }
+        pxcHeartbeatTimers.removeAll()
+        reconnectGraceTimer?.cancel()
+        reconnectGraceTimer = nil
         FrameLogger.shared.logEvent("MirrorStreamListener: portas fechadas")
     }
 
     private func startListener(for channel: Channel) {
         guard let port = NWEndpoint.Port(rawValue: channel.port) else { return }
         do {
-            // 2026-09-10, análise do 15º teste de campo: em 2 dos 3 ciclos de mirror, o painel
-            // parou de mandar REQ_RV_DATA_NEXT (10920) alguns segundos antes da desconexão
-            // manual, sem nenhum erro/cancelamento logado do lado da conexão — assinatura
-            // clássica de socket TCP morto silenciosamente (ex.: hiccup momentâneo de WiFi) que
-            // o `NWParameters.tcp` default não detecta rápido (TCP sem keepalive pode ficar
-            // "pendurado" por minutos antes do SO desistir). Habilita keepalive agressivo pra
-            // detectar isso em poucos segundos — quando o socket morre, `connection.
-            // stateUpdateHandler` recebe `.failed` e já limpa `connections`/`recvBuffers` (ver
-            // `accept(_:channel:)`), o que deixa o listener pronto pra aceitar uma reconexão
-            // nova do painel em vez de ficar esperando pra sempre por pulls que não vêm mais.
-            // Mitigação best-effort pro próximo teste, não confirmada (sem compilador local).
+            // 2026-09-10, análise do 15º teste de campo: keepalive TCP habilitado pra detectar
+            // socket morto silenciosamente (sem ele, TCP pode ficar "pendurado" por minutos).
+            // 2026-09-11, FIX DO ERROR 60 (MotoBridge_ECP_Handoff.md seção 7): os valores
+            // originais eram agressivos demais (idle=3s, 3 probes de 1s) pra um protocolo que é
+            // PULL — os canais ficam ociosos por design entre pedidos do painel (a 10922 fica
+            // muda a sessão inteira depois do handshake). Resultado: 82 ocorrências de
+            // `NWError error 60 (ETIMEDOUT)` derrubando sessões SAUDÁVEIS a cada ~15s — o
+            // painel nunca rejeitou a sessão, quem a matava era o timeout do nosso lado.
+            // Valores relaxados: socket realmente morto ainda é detectado (~50s no pior caso,
+            // suficiente pro caso do 15º teste), mas uma sessão ociosa-porém-viva não é mais
+            // executada em segundos. A "vida" da conexão é garantida pelo heartbeat de
+            // APLICAÇÃO (0x40/0x41 na ctrl), não pela atividade contínua do socket.
             let tcpOptions = NWProtocolTCP.Options()
             tcpOptions.enableKeepalive = true
-            tcpOptions.keepaliveIdle = 3
-            tcpOptions.keepaliveCount = 3
-            tcpOptions.keepaliveInterval = 1
+            tcpOptions.keepaliveIdle = 30
+            tcpOptions.keepaliveCount = 4
+            tcpOptions.keepaliveInterval = 5
             let params = NWParameters(tls: nil, tcp: tcpOptions)
             params.allowLocalEndpointReuse = true
             let listener = try NWListener(using: params, on: port)
@@ -271,19 +316,30 @@ public final class MirrorStreamListener {
     private func accept(_ connection: NWConnection, channel: Channel) {
         let id = ObjectIdentifier(connection)
         connections[id] = connection
+        connectionPorts[id] = channel.port
         FrameLogger.shared.logEvent("MirrorStream[\(channel.label):\(channel.port)]: painel CONECTOU (\(connection.endpoint))")
+        // NÃO cancela a janela de graça aqui (ver `mirrorReconnectGrace`): um accept parcial
+        // (ex.: só a 10922 voltou) não significa recuperação — a decisão de dispensar ou não
+        // o re-convite é tomada no disparo do timer, olhando as 3 portas.
+        if reconnectGraceTimer != nil {
+            FrameLogger.shared.logEvent("MirrorStream[\(channel.label):\(channel.port)]: reconexão espontânea do painel durante a janela de graça (supportMirrorReconnect)")
+        }
         connection.stateUpdateHandler = { [weak self] state in
             Task { @MainActor in
                 switch state {
                 case .failed(let error):
                     FrameLogger.shared.logEvent("MirrorStream[\(channel.label):\(channel.port)]: conexão falhou — \(error.localizedDescription)")
                     self?.connections.removeValue(forKey: id)
+                    self?.connectionPorts.removeValue(forKey: id)
                     self?.recvBuffers.removeValue(forKey: id)
+                    self?.stopPxcHeartbeat(id: id)
                     self?.handleConnectionLost(channel: channel)
                 case .cancelled:
                     FrameLogger.shared.logEvent("MirrorStream[\(channel.label):\(channel.port)]: conexão encerrada")
                     self?.connections.removeValue(forKey: id)
+                    self?.connectionPorts.removeValue(forKey: id)
                     self?.recvBuffers.removeValue(forKey: id)
+                    self?.stopPxcHeartbeat(id: id)
                 default:
                     break
                 }
@@ -291,6 +347,36 @@ public final class MirrorStreamListener {
         }
         connection.start(queue: Self.networkQueue)
         receive(on: connection, channel: channel)
+        if channel.port == 10922 {
+            startPxcHeartbeat(on: connection, channel: channel, id: id)
+        }
+    }
+
+    /// Ver comentário em `pxcHeartbeatTimers` (EXPERIMENTAL, 18º teste de campo). Reenvia o
+    /// mesmo `ack hello Pxc` (type=65537) periodicamente, numa cadência bem abaixo dos ~15s de
+    /// silêncio observados antes do painel derrubar a sessão inteira.
+    private func startPxcHeartbeat(on connection: NWConnection, channel: Channel, id: ObjectIdentifier) {
+        pxcHeartbeatTimers[id]?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: Self.networkQueue)
+        timer.schedule(deadline: .now() + Self.pxcHeartbeatInterval, repeating: Self.pxcHeartbeatInterval)
+        timer.setEventHandler { [weak self] in
+            Task { @MainActor in
+                guard let self, self.connections[id] != nil else { return }
+                // reserved=0 de propósito (não é oversight): esse ack normalmente ecoa o
+                // `reserved` do hello recebido (ver comentário de `CmdBaseHead`), mas aqui não
+                // existe request original pra ecoar — 0 é o único valor já observado nesse
+                // campo, então é o chute mais seguro disponível.
+                let ackData = CmdBaseHead.build(type: Self.pxcHelloType &+ 1, body: Data(), reserved: 0)
+                self.send(ackData, on: connection, channel: channel, note: "heartbeat Pxc experimental (ack hello não solicitado, ver 18º teste)")
+            }
+        }
+        timer.resume()
+        pxcHeartbeatTimers[id] = timer
+    }
+
+    private func stopPxcHeartbeat(id: ObjectIdentifier) {
+        pxcHeartbeatTimers[id]?.cancel()
+        pxcHeartbeatTimers.removeValue(forKey: id)
     }
 
     /// Chamado quando o keepalive TCP (ver comentário em `startListener`) detecta que uma
@@ -305,8 +391,34 @@ public final class MirrorStreamListener {
     /// costumam cair quase juntas (mesma causa raiz), só a primeira chamada dispara de fato.
     private func handleConnectionLost(channel: Channel) {
         guard started, MirrorVideoPipeline.shared.isCapturing else { return }
-        FrameLogger.shared.logEvent("MirrorStream[\(channel.label):\(channel.port)]: pipeline de vídeo ainda ativo — pedindo recuperação da ponte mirror ao BLEManager")
-        BLEManager.shared?.reconnectMirrorBridge()
+        // Ver comentário de `mirrorReconnectGrace`: em vez de disparar o re-convite completo
+        // na hora (que reseta a tela do painel pro QR), dá ao painel uma janela pra
+        // reconectar sozinho nos listeners — as 3 portas costumam cair quase juntas, então
+        // uma única janela cobre a rajada (guard abaixo evita janelas duplicadas).
+        guard reconnectGraceTimer == nil else { return }
+        FrameLogger.shared.logEvent("MirrorStream[\(channel.label):\(channel.port)]: conexão caiu com pipeline ativo — aguardando \(Self.mirrorReconnectGrace)s pelo reconnect espontâneo do painel (supportMirrorReconnect:true) antes do re-convite completo")
+        let timer = DispatchSource.makeTimerSource(queue: Self.networkQueue)
+        timer.schedule(deadline: .now() + Self.mirrorReconnectGrace)
+        timer.setEventHandler { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                self.reconnectGraceTimer?.cancel()
+                self.reconnectGraceTimer = nil
+                guard self.started, MirrorVideoPipeline.shared.isCapturing else { return }
+                // Decisão no disparo (não no accept): só dispensa o re-convite se as 3
+                // portas de mirror estão conectadas de novo — reconexão parcial ainda
+                // dispara a rede de segurança (ver comentário de `mirrorReconnectGrace`).
+                let livePorts = Set(self.connectionPorts.values)
+                if livePorts.isSuperset(of: Self.requiredMirrorPorts) {
+                    FrameLogger.shared.logEvent("MirrorStream: painel reconectou SOZINHO nas 3 portas dentro da janela de graça — re-convite completo dispensado (supportMirrorReconnect)")
+                    return
+                }
+                FrameLogger.shared.logEvent("MirrorStream: janela de graça expirou com portas vivas \(livePorts.sorted()) (precisa \(Self.requiredMirrorPorts.sorted())) — pedindo re-convite completo ao BLEManager")
+                BLEManager.shared?.reconnectMirrorBridge()
+            }
+        }
+        timer.resume()
+        reconnectGraceTimer = timer
     }
 
     // MARK: - Leitura com buffer (framing por mensagem, não por chunk de TCP)
@@ -323,6 +435,27 @@ public final class MirrorStreamListener {
                     self.drainBuffer(on: connection, channel: channel)
                 }
                 if let error {
+                    // FIX DO ERROR 60 (MotoBridge_ECP_Handoff.md seção 7): o ECP no canal de
+                    // dados é request-response (pull) — entre pedidos do painel a conexão fica
+                    // ociosa POR DESIGN, e o `receive` pode devolver ETIMEDOUT (POSIX 60) numa
+                    // leitura ociosa com a conexão ainda viva. Tratar isso como queda era o que
+                    // derrubava a sessão inteira a cada ~15s (82 ocorrências no log de
+                    // 2026-09-11, painel nunca rejeitou nada). Read ocioso: só re-arma a
+                    // próxima leitura e segue — NÃO descarta o buffer, NÃO derruba nada.
+                    // Queda real continua sendo tratada exclusivamente pelo
+                    // `stateUpdateHandler` (`.failed`/`.cancelled`).
+                    if case .posix(let code) = error, code == .ETIMEDOUT {
+                        // Só re-arma se a conexão ainda está viva no nosso registro: quando o
+                        // keepalive TCP declara a conexão MORTA de verdade, ela vai pra
+                        // `.failed(ETIMEDOUT)` e o `stateUpdateHandler` a remove de
+                        // `connections` — re-armar um receive numa conexão failed completaria
+                        // imediatamente com o mesmo erro, num spin infinito (apontado na
+                        // revisão independente).
+                        guard self.connections[id] != nil else { return }
+                        FrameLogger.shared.logEvent("MirrorStream[\(channel.label):\(channel.port)]: read ocioso (ETIMEDOUT/error 60) — conexão segue viva, re-armando leitura")
+                        self.receive(on: connection, channel: channel)
+                        return
+                    }
                     FrameLogger.shared.logEvent("MirrorStream[\(channel.label):\(channel.port)]: erro na leitura — \(error.localizedDescription)")
                     self.recvBuffers.removeValue(forKey: id)
                     return
