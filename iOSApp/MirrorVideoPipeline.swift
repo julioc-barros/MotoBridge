@@ -255,6 +255,38 @@ final class MirrorVideoPipeline {
             FrameLogger.shared.logEvent("MirrorVideoPipeline: bitRate pedido pelo painel (\(requestedBitRate)) capado pra \(targetBitRate) — mitigação experimental de possível contenção BLE/WiFi")
         }
 
+        // 25º TESTE (entrada 26): chamar `recorder.startCapture` com o app em background/
+        // tela bloqueada não captura NADA — e ainda ENFILEIRA o alerta de permissão de
+        // gravação do ReplayKit pro próximo desbloqueio (visto em campo: o usuário
+        // desbloqueava pra checar a reconexão e levava o prompt na cara, bem na hora
+        // errada). Se este start chegou com o app fora de foreground (típico: o painel
+        // reconectou e mandou cmdType=112 com o celular bloqueado no bolso), pula o
+        // ReplayKit por completo — vai direto pro modo sintético (encoder de SOFTWARE,
+        // único que aceita frames em background — entrada 23 — + MapFrameSource desenhando
+        // o mapa). A captura REAL começa no próximo didBecomeActive via `handleForeground()`
+        // (que faz stop()+start() já em foreground). O guard `recorder.isAvailable` é
+        // irrelevante neste caminho — ReplayKit não é usado.
+        if UIApplication.shared.applicationState != .active {
+            setUpCompressionSession(softwareEncoder: true)
+            guard compressionSession != nil else { return }
+            cachedParameterSets = nil
+            pendingFrames.removeAll()
+            hasDeliverableKeyframe = false
+            forceKeyframeOnNextEncode = true
+            lastAcceptedPresentationTime = nil
+            lastFrameDeliveredAt = nil
+            frameCounter = 0
+            backpressureSkipCount = 0
+            queueOverflowCount = 0
+            encodeCallbackErrorCount = 0
+            captureConfirmedStarted = false
+            isRunning = true
+            usingSyntheticSource = true
+            FrameLogger.shared.logEvent("MirrorVideoPipeline: start() com app em background — pulando ReplayKit (evita o prompt de gravação enfileirado pro desbloqueio, 25º teste) e indo direto pro modo sintético (\(targetWidth)x\(targetHeight), encoder de software)")
+            MapFrameSource.shared.start()
+            return
+        }
+
         guard recorder.isAvailable else {
             FrameLogger.shared.logEvent("MirrorVideoPipeline: RPScreenRecorder indisponível neste dispositivo — vídeo real não vai rolar, painel continua só com \"sem frame\"")
             return

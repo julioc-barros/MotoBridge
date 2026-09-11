@@ -40,6 +40,13 @@ public final class BLEManager: NSObject, ObservableObject {
         case discoveringServices
         case handshaking
         case connected
+        /// 25º teste (entrada 26): o BLE caiu mas a sessão de mirror WiFi segue viva
+        /// (painel puxando vídeo ~21 req/s). O painel NÃO re-anuncia BLE enquanto a
+        /// sessão de mirror dele vive — escanear aqui é inútil e ainda rouba rádio
+        /// 2.4GHz do WiFi que carrega o vídeo. Ficamos neste estado, o piloto continua
+        /// vendo o mapa, e só quando a sessão de mirror morrer
+        /// (`mirrorSessionRecoveryNeeded`) fazemos o reset completo + scan.
+        case connectedMirrorOnly
         case disconnected(reason: String?)
     }
 
@@ -166,6 +173,25 @@ public final class BLEManager: NSObject, ObservableObject {
     /// PULAR o envio do cmd 80 (ver `handshakeSkipDivisorWhileMirroring`), não pra nada
     /// além disso.
     private var handshakeTickCount = 0
+
+    /// Escalada do scan (25º teste, entrada 26): se um scan roda `scanEscalationTimeout`
+    /// sem achar o painel E os listeners de mirror ainda estão abertos, o painel
+    /// provavelmente está preso numa sessão de mirror "zumbi" conosco (ele não re-anuncia
+    /// BLE enquanto acha que a sessão vive — no 25º teste o scan rodou 10 min em vão e a
+    /// única saída foi matar o app). O reset completo fecha as portas → painel derruba a
+    /// sessão → volta a anunciar. Roda no máximo 1× por episódio: o próprio reset fecha
+    /// os listeners, então a condição `isStarted` nunca é true no scan seguinte.
+    private var scanEscalationTimer: Timer?
+    private static let scanEscalationTimeout: TimeInterval = 20.0
+    /// Guarda de reentrância do `fullResetAndReconnect` (watchdog + janela de graça +
+    /// escalada do scan podem pedir reset quase juntos).
+    private var isFullResetInProgress = false
+    /// Momento do último re-convite LEVE (`reconnectMirrorBridge`) disparado pelo
+    /// `mirrorSessionRecoveryNeeded`. Se o watchdog reportar a mesma morte de novo dentro
+    /// de `lightRecoveryEscalationWindow`, o convite não funcionou → reset completo.
+    private var lastLightMirrorRecoveryAt: Date?
+    /// > rearme do watchdog (30s) + folga, < tempo de duas mortes independentes típicas.
+    private static let lightRecoveryEscalationWindow: TimeInterval = 90.0
     /// 2026-09-10: hipótese nova pro padrão de quedas em rajada (~15s) visto no log do
     /// teste de campo de hoje — contenção de rádio no iPhone entre BLE (handshake a cada
     /// 3s) e o hotspot WiFi carregando vídeo H264 real, os dois no mesmo chip/antena
@@ -263,6 +289,17 @@ public final class BLEManager: NSObject, ObservableObject {
                 self.centralManager.scanForPeripherals(withServices: nil, options: nil)
             }
         }
+
+        // Escalada (25º teste) — ver comentário de `scanEscalationTimer`.
+        scanEscalationTimer?.invalidate()
+        scanEscalationTimer = Timer.scheduledTimer(withTimeInterval: Self.scanEscalationTimeout, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.state == .scanning, !self.didFindPeripheral,
+                      !self.userInitiatedDisconnect,
+                      MirrorStreamListener.shared.isStarted else { return }
+                self.fullResetAndReconnect(reason: "scan sem achados por \(Int(Self.scanEscalationTimeout))s com listeners de mirror ainda abertos — painel provavelmente preso em sessão zumbi")
+            }
+        }
     }
 
     public func disconnect() {
@@ -282,6 +319,10 @@ public final class BLEManager: NSObject, ObservableObject {
         reconnectTimer = nil
         fallbackScanTimer?.invalidate()
         fallbackScanTimer = nil
+        scanEscalationTimer?.invalidate()
+        scanEscalationTimer = nil
+        isFullResetInProgress = false
+        lastLightMirrorRecoveryAt = nil
         handshakeTimerSource?.cancel()
         handshakeTimerSource = nil
         didOfferWifiBridge = false
@@ -326,6 +367,92 @@ public final class BLEManager: NSObject, ObservableObject {
         FrameLogger.shared.logEvent("reconnectMirrorBridge: mirror caiu com BLE ainda conectado — reabrindo listeners e reconectando identity-check em \(ip)")
         MirrorStreamListener.shared.start()
         mirrorBridge.connect(toPanelIP: ip)
+    }
+
+    /// Ponto único de decisão quando a sessão de MIRROR morre (chamado pelo watchdog de
+    /// silêncio e pela janela de graça do `MirrorStreamListener` — 25º teste, entrada 26).
+    /// Com BLE ainda conectado, o re-convite leve (`reconnectMirrorBridge`) resolve; sem
+    /// BLE, aquele caminho era um beco sem saída (guard `state == .connected`) — agora cai
+    /// no reset completo, que fecha os listeners pra forçar o painel a re-anunciar BLE.
+    /// Botão "Reiniciar conexão" da UI (25º teste: no campo faltava um botão que fizesse
+    /// o equivalente a matar o app — este é ele). Limpa a intenção de desconectar (o
+    /// usuário está pedindo pra RECONECTAR) antes de disparar o reset completo.
+    public func userRequestedFullRestart() {
+        FrameLogger.shared.logEvent("UI: usuário tocou \"Reiniciar conexão\"")
+        userInitiatedDisconnect = false
+        isFullResetInProgress = false
+        fullResetAndReconnect(reason: "pedido manual do usuário (Reiniciar conexão)")
+    }
+
+    public func mirrorSessionRecoveryNeeded(reason: String) {
+        FrameLogger.shared.logEvent("mirrorSessionRecoveryNeeded: \(reason) — estado BLE atual: \(state)")
+        // Escalada: se o re-convite leve já foi tentado há pouco e o watchdog está
+        // reportando a MESMA morte de novo (rearme de 30s), o convite não surtiu efeito —
+        // vai direto pro reset completo em vez de re-convidar pra sempre.
+        if state == .connected {
+            if let last = lastLightMirrorRecoveryAt,
+               Date().timeIntervalSince(last) < Self.lightRecoveryEscalationWindow {
+                FrameLogger.shared.logEvent("mirrorSessionRecoveryNeeded: re-convite leve há \(Int(Date().timeIntervalSince(last)))s não ressuscitou a sessão — ESCALANDO pro reset completo")
+                lastLightMirrorRecoveryAt = nil
+                fullResetAndReconnect(reason: "escalada: re-convite leve falhou (\(reason))")
+            } else {
+                lastLightMirrorRecoveryAt = Date()
+                reconnectMirrorBridge()
+            }
+        } else {
+            fullResetAndReconnect(reason: reason)
+        }
+    }
+
+    /// O "matar o app sem matar o app" (25º teste): no campo, a única forma de recuperar
+    /// era fechar o app inteiro — porque isso fecha os listeners TCP, o painel percebe a
+    /// sessão de mirror morta, desiste dela e VOLTA a anunciar BLE. Este método reproduz
+    /// exatamente esse efeito por dentro: fecha listeners + identity-check, zera todo o
+    /// estado de sessão e recomeça o scan do zero após uma pausa curta (dando tempo do
+    /// painel processar a queda e reabrir o advertisement).
+    public func fullResetAndReconnect(reason: String) {
+        guard !userInitiatedDisconnect else {
+            FrameLogger.shared.logEvent("fullResetAndReconnect: ignorado — usuário pediu desconexão")
+            return
+        }
+        guard !isFullResetInProgress else {
+            FrameLogger.shared.logEvent("fullResetAndReconnect: ignorado — reset já em andamento")
+            return
+        }
+        isFullResetInProgress = true
+        FrameLogger.shared.logEvent("fullResetAndReconnect: RESET COMPLETO — \(reason). Fechando listeners de mirror (painel vai derrubar a sessão e re-anunciar BLE), zerando estado de sessão e reescaneando em 3s")
+        centralManager.stopScan()
+        reconnectTimer?.invalidate()
+        reconnectTimer = nil
+        fallbackScanTimer?.invalidate()
+        fallbackScanTimer = nil
+        scanEscalationTimer?.invalidate()
+        scanEscalationTimer = nil
+        handshakeTimerSource?.cancel()
+        handshakeTimerSource = nil
+        MirrorStreamListener.shared.stop()
+        mirrorBridge.disconnect()
+        didOfferWifiBridge = false
+        didAttemptPanelWifiJoin = false
+        lastKnownPanelIP = nil
+        lastMirrorReconnectAttempt = nil
+        lastLightMirrorRecoveryAt = nil
+        handshakeTickCount = 0
+        handshakeStatus = nil
+        if let peripheral = panelPeripheral {
+            centralManager.cancelPeripheralConnection(peripheral)
+            panelPeripheral = nil
+            writeCharacteristic = nil
+        }
+        state = .disconnected(reason: "reset completo: \(reason)")
+        reconnectTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isFullResetInProgress = false
+                guard !self.userInitiatedDisconnect else { return }
+                self.startScan()
+            }
+        }
     }
 
     /// Manda cmd 82 (`ECPWifiBridge.buildAPInfo`) com as credenciais do Hotspot Pessoal
@@ -473,6 +600,8 @@ extension BLEManager: CBCentralManagerDelegate {
             didFindPeripheral = true
             fallbackScanTimer?.invalidate()
             fallbackScanTimer = nil
+            scanEscalationTimer?.invalidate()
+            scanEscalationTimer = nil
             centralManager.stopScan()
             panelPeripheral = peripheral
             peripheral.delegate = self
@@ -522,6 +651,21 @@ extension BLEManager: CBCentralManagerDelegate {
             handshakeTimerSource = nil
             writeCharacteristic = nil
             panelPeripheral = nil
+
+            // 25º TESTE (entrada 26), ACHADO-CHAVE: o BLE cai (CBErrorDomain code=6)
+            // minutos após o bloqueio, mas a sessão de mirror WiFi sobrevive sozinha —
+            // e o painel NÃO re-anuncia BLE enquanto a sessão dele vive. Escanear aqui
+            // rodou 10 min em vão no campo e ainda roubava rádio 2.4GHz do WiFi que
+            // carrega o vídeo. Se o mirror está vivo, ficamos em `.connectedMirrorOnly`
+            // (o piloto continua vendo o mapa!) e NÃO escaneamos; quando a sessão de
+            // mirror morrer, o watchdog do MirrorStreamListener chama
+            // `mirrorSessionRecoveryNeeded` → reset completo → scan.
+            if !userInitiatedDisconnect, MirrorStreamListener.shared.isMirrorSessionAlive {
+                FrameLogger.shared.logEvent("BLE caiu mas a sessão de MIRROR está viva — entrando em connectedMirrorOnly (sem scan: o painel não re-anuncia BLE com mirror ativo; vídeo segue fluindo)")
+                state = .connectedMirrorOnly
+                return
+            }
+
             state = .disconnected(reason: error?.localizedDescription)
 
             // Auto-reconnect (2026-09-10): se não fomos nós que pedimos pra desconectar,

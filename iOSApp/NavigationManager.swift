@@ -73,12 +73,36 @@ public final class NavigationManager: NSObject, ObservableObject {
     /// Distância (m) até o ponto da próxima manobra abaixo da qual avançamos pro próximo step.
     private let stepAdvanceThreshold: CLLocationDistance = 25
 
+    // MARK: - Recálculo de rota (entrada 26, 25º teste: "a tela não recalcula a rota em
+    // momento nenhum — mudei o trajeto e ela continuou me mostrando o caminho antigo")
+
+    /// Destino da navegação atual — guardado pra poder recalcular a rota do ponto atual
+    /// sem o usuário buscar de novo. Setado em `startNavigation`, limpo em
+    /// `stopNavigation`/`finishArrival`.
+    private var destinationItem: MKMapItem?
+    /// Coordenadas da polyline da rota ATUAL — cache pro teste de "fora da rota" a cada
+    /// fix de GPS (extrair da polyline é O(n), só refaz quando a rota muda).
+    private var routeCoords: [CLLocationCoordinate2D] = []
+    /// Leituras de GPS consecutivas fora da rota — 1 leitura ruim pode ser ruído/túnel;
+    /// `offRouteStreakNeeded` seguidas é desvio de verdade.
+    private var offRouteStreak = 0
+    /// Recálculo já em voo — evita disparar vários MKDirections em paralelo.
+    private var isRerouting = false
+    /// Último recálculo — debounce: se o MKDirections devolver uma rota que o usuário
+    /// TAMBÉM não vai seguir, não martela a API a cada fix de GPS.
+    private var lastRerouteAt: Date?
+    private static let offRouteThresholdMeters: CLLocationDistance = 50
+    private static let offRouteStreakNeeded = 3
+    private static let rerouteDebounceSeconds: TimeInterval = 20
+
     public init(bleManager: BLEManager) {
         self.bleManager = bleManager
         super.init()
         locationManager.delegate = self
         locationManager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
         locationManager.activityType = .automotiveNavigation
+        searchCompleter.delegate = self
+        searchCompleter.resultTypes = [.address, .pointOfInterest]
         observeAppLifecycle()
     }
 
@@ -154,7 +178,49 @@ public final class NavigationManager: NSObject, ObservableObject {
 
     // MARK: - Busca de destino
 
-    /// Busca endereços/lugares por texto (autocomplete simples via MKLocalSearch).
+    /// Sugestões em tempo real enquanto o usuário digita (entrada 26, pedido do 25º
+    /// teste: "falta sugestões em tempo real enquanto eu estiver realizando a busca").
+    /// Alimentado pelo `MKLocalSearchCompleter` (o MESMO motor de autocomplete do app
+    /// Mapas da Apple) — cada tecla atualiza `queryFragment` e o delegate publica os
+    /// resultados aqui. IMPORTANTE: é um serviço ONLINE (como todo o MapKit) — sem
+    /// internet, sugestões e rotas não funcionam.
+    @Published public private(set) var searchSuggestions: [MKLocalSearchCompletion] = []
+
+    private let searchCompleter = MKLocalSearchCompleter()
+
+    /// Chamado a cada tecla do campo de busca. Prioriza resultados perto da posição
+    /// atual (região de ~40km) — "Rua XV" acha a da SUA cidade, não a de outro estado.
+    public func updateSearchQuery(_ text: String) {
+        guard !text.isEmpty else {
+            searchCompleter.queryFragment = ""
+            searchSuggestions = []
+            return
+        }
+        if let coordinate = currentCoordinate {
+            searchCompleter.region = MKCoordinateRegion(
+                center: coordinate,
+                latitudinalMeters: 40_000,
+                longitudinalMeters: 40_000
+            )
+        }
+        searchCompleter.queryFragment = text
+    }
+
+    /// Resolve uma sugestão escolhida num `MKMapItem` com coordenada (a sugestão do
+    /// completer é só texto) — é o que `startNavigation(to:)` precisa.
+    public func resolve(_ completion: MKLocalSearchCompletion) async -> MKMapItem? {
+        let request = MKLocalSearch.Request(completion: completion)
+        do {
+            let response = try await MKLocalSearch(request: request).start()
+            return response.mapItems.first
+        } catch {
+            FrameLogger.shared.logEvent("NavigationManager: falha ao resolver sugestão \"\(completion.title)\" — \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    /// Busca direta por texto (fallback — usada se o usuário der Enter sem escolher
+    /// uma sugestão).
     public func search(query: String, near region: MKCoordinateRegion? = nil) async -> [MKMapItem] {
         let request = MKLocalSearch.Request()
         request.naturalLanguageQuery = query
@@ -176,6 +242,7 @@ public final class NavigationManager: NSObject, ObservableObject {
         }
         state = .searchingRoute
         destinationName = destination.name
+        destinationItem = destination
 
         let request = MKDirections.Request()
         request.source = MKMapItem(placemark: MKPlacemark(coordinate: origin.coordinate))
@@ -192,6 +259,8 @@ public final class NavigationManager: NSObject, ObservableObject {
             route = firstRoute
             steps = firstRoute.steps.filter { !$0.instructions.isEmpty || $0 === firstRoute.steps.last }
             currentStepIndex = 0
+            cacheRouteCoords(firstRoute)
+            offRouteStreak = 0
             state = .navigating
             // Entrada (25): começa a baixar os tiles de mapa real da rota (em foreground)
             // pro modo bloqueado compor um mapa de verdade — ver MapSnapshotCache.swift.
@@ -225,6 +294,11 @@ public final class NavigationManager: NSObject, ObservableObject {
         steps = []
         currentStepIndex = 0
         destinationName = nil
+        destinationItem = nil
+        routeCoords = []
+        offRouteStreak = 0
+        isRerouting = false
+        lastRerouteAt = nil
         state = .idle
         MapSnapshotCache.shared.routeDidChange(nil)
     }
@@ -294,8 +368,118 @@ public final class NavigationManager: NSObject, ObservableObject {
         if let guideFrame = try? ECPNavigation.buildGuideFrame(active: false) {
             bleManager?.send(guideFrame)
         }
+        destinationItem = nil
+        routeCoords = []
+        offRouteStreak = 0
+        isRerouting = false
+        lastRerouteAt = nil
         // Libera os tiles de mapa real — chegou, não precisa mais deles na memória.
         MapSnapshotCache.shared.routeDidChange(nil)
+    }
+
+    // MARK: - Recálculo de rota (entrada 26) — detecção + reroute
+
+    private func cacheRouteCoords(_ route: MKRoute) {
+        let polyline = route.polyline
+        var coords = [CLLocationCoordinate2D](
+            repeating: kCLLocationCoordinate2DInvalid,
+            count: polyline.pointCount
+        )
+        polyline.getCoordinates(&coords, range: NSRange(location: 0, length: polyline.pointCount))
+        routeCoords = coords
+    }
+
+    /// Distância perpendicular (m) da posição ao segmento mais próximo da polyline —
+    /// projeção POR SEGMENTO (mesma lição do `MapFrameSource.routeHeading`: por vértice
+    /// falharia nas retas longas, onde os vértices ficam a centenas de metros).
+    private func distanceFromRoute(_ coordinate: CLLocationCoordinate2D) -> CLLocationDistance? {
+        guard routeCoords.count >= 2 else { return nil }
+        let mLat = 111_132.0
+        let mLon = 111_320.0 * cos(coordinate.latitude * .pi / 180)
+        func local(_ c: CLLocationCoordinate2D) -> (e: Double, n: Double) {
+            ((c.longitude - coordinate.longitude) * mLon,
+             (c.latitude - coordinate.latitude) * mLat)
+        }
+        var bestD2 = Double.greatestFiniteMagnitude
+        var a = local(routeCoords[0])
+        for i in 0..<(routeCoords.count - 1) {
+            let b = local(routeCoords[i + 1])
+            let vx = b.e - a.e
+            let vy = b.n - a.n
+            let len2 = vx * vx + vy * vy
+            let t = len2 > 0 ? max(0, min(1, -(a.e * vx + a.n * vy) / len2)) : 0
+            let cx = a.e + t * vx
+            let cy = a.n + t * vy
+            let d2 = cx * cx + cy * cy
+            if d2 < bestD2 { bestD2 = d2 }
+            a = b
+        }
+        return bestD2.squareRoot()
+    }
+
+    /// Chamado a cada fix de GPS (`didUpdateLocations`) com navegação ativa. Funciona em
+    /// BACKGROUND também (o app tem background mode `location`, e MKDirections é uma
+    /// chamada de rede comum) — era exatamente o cenário do 25º teste: celular bloqueado,
+    /// usuário muda o trajeto, e a tela seguia mostrando a rota velha até o fim.
+    private func checkOffRouteAndMaybeReroute(_ location: CLLocation) {
+        guard state == .navigating, !isRerouting, destinationItem != nil else { return }
+        guard let dist = distanceFromRoute(location.coordinate) else { return }
+        if dist <= Self.offRouteThresholdMeters {
+            offRouteStreak = 0
+            return
+        }
+        offRouteStreak += 1
+        guard offRouteStreak >= Self.offRouteStreakNeeded else { return }
+        if let last = lastRerouteAt, Date().timeIntervalSince(last) < Self.rerouteDebounceSeconds {
+            return
+        }
+        offRouteStreak = 0
+        lastRerouteAt = Date()
+        FrameLogger.shared.logEvent(String(format: "NavigationManager: FORA DA ROTA (%.0fm da polyline, %d fixes seguidos) — recalculando rota pro mesmo destino", dist, Self.offRouteStreakNeeded))
+        Task { await self.reroute(from: location) }
+    }
+
+    /// Recalcula a rota da posição atual pro MESMO destino e troca tudo em voo — a
+    /// navegação não "para": o próximo tick de NaviInfo e o próximo frame do
+    /// `MapFrameSource` já usam a rota nova (a comparação por identidade do MKRoute nos
+    /// caches faz o resto). LIMITAÇÃO honesta: os TILES de mapa real da rota nova só
+    /// baixam no próximo foreground (MKMapSnapshotter é GPU, bloqueado em background) —
+    /// enquanto isso o desenho vetorial (polyline azul nova) cobre o modo bloqueado.
+    private func reroute(from location: CLLocation) async {
+        guard let destination = destinationItem, state == .navigating else { return }
+        isRerouting = true
+        defer { isRerouting = false }
+
+        let request = MKDirections.Request()
+        request.source = MKMapItem(placemark: MKPlacemark(coordinate: location.coordinate))
+        request.destination = destination
+        request.transportType = .automobile
+        request.requestsAlternateRoutes = false
+
+        do {
+            let response = try await MKDirections(request: request).calculate()
+            // Usuário encerrou OU iniciou navegação pra OUTRO destino durante o cálculo:
+            // descarta o resultado velho pra não sobrescrever a rota nova.
+            guard state == .navigating, destinationItem === destination else { return }
+            guard let newRoute = response.routes.first else {
+                FrameLogger.shared.logEvent("NavigationManager: recálculo não achou rota nova — mantendo a atual")
+                return
+            }
+            route = newRoute
+            steps = newRoute.steps.filter { !$0.instructions.isEmpty || $0 === newRoute.steps.last }
+            currentStepIndex = 0
+            cacheRouteCoords(newRoute)
+            offRouteStreak = 0
+            MapSnapshotCache.shared.routeDidChange(newRoute)
+            FrameLogger.shared.logEvent(String(format: "NavigationManager: rota RECALCULADA — %.1f km, ~%.0f min", newRoute.distance / 1000, newRoute.expectedTravelTime / 60))
+            sendCurrentNavInfo(distanceRemaining: newRoute.distance,
+                                timeRemaining: newRoute.expectedTravelTime,
+                                speedKmh: max(0, (location.speed >= 0 ? location.speed : 0) * 3.6))
+        } catch {
+            // Sem rede (5G caído, visto no 25º teste) ou erro do serviço: loga e segue com
+            // a rota velha — o debounce tenta de novo em ~20s se continuar fora dela.
+            FrameLogger.shared.logEvent("NavigationManager: recálculo FALHOU (\(error.localizedDescription)) — mantendo rota atual, nova tentativa se seguir fora dela")
+        }
     }
 
     // MARK: - Geometria da rota (aproximações — MapKit não dá distância residual pronta)
@@ -387,6 +571,8 @@ extension NavigationManager: CLLocationManagerDelegate {
             // Desliza a janela de tiles de mapa real (no-op em background/sem rota).
             if self.state == .navigating {
                 MapSnapshotCache.shared.locationDidUpdate(last.coordinate)
+                // Entrada 26: detecção de desvio de rota + recálculo automático.
+                self.checkOffRouteAndMaybeReroute(last)
             }
         }
     }
@@ -404,6 +590,29 @@ extension NavigationManager: CLLocationManagerDelegate {
         let status = manager.authorizationStatus
         Task { @MainActor in
             FrameLogger.shared.logEvent("NavigationManager: autorização de localização mudou pra \(status.rawValue) (3=whenInUse, 4=always)")
+        }
+    }
+}
+
+// MARK: - Autocomplete (entrada 26) — delegate do MKLocalSearchCompleter
+
+extension NavigationManager: MKLocalSearchCompleterDelegate {
+    public nonisolated func completerDidUpdateResults(_ completer: MKLocalSearchCompleter) {
+        // Mesmo padrão dos outros delegates do arquivo: entrega fora do MainActor,
+        // salto explícito pra publicar. Copia os results ANTES do salto (a propriedade
+        // do completer pode mudar no meio-tempo com a próxima tecla).
+        let results = completer.results
+        Task { @MainActor in
+            self.searchSuggestions = results
+        }
+    }
+
+    public nonisolated func completer(_ completer: MKLocalSearchCompleter, didFailWithError error: Error) {
+        // Típico: sem internet (MapKit é online — ver comentário de `searchSuggestions`).
+        // Não é fatal: limpa as sugestões e loga; a próxima tecla tenta de novo.
+        Task { @MainActor in
+            self.searchSuggestions = []
+            FrameLogger.shared.logEvent("NavigationManager: autocomplete falhou — \(error.localizedDescription) (MapKit precisa de internet)")
         }
     }
 }

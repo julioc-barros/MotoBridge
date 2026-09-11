@@ -29,11 +29,15 @@ import MotoBridgeProtocol
 final class MapFrameSource {
     static let shared = MapFrameSource()
 
-    /// 1 frame/s — o conteúdo (mapa + texto) muda devagar e cada frame sintético vira um
-    /// keyframe H264 (ver `feedSyntheticFrame`); mais rápido que isso só gastaria CPU/
-    /// rádio. O render CPU leva poucos ms (medido e logado abaixo), então a cadência é
-    /// limitada por escolha, não por custo.
-    private static let frameInterval: TimeInterval = 1.0
+    /// ~3 frames/s — subido de 1fps após o 25º teste ("as vezes eu ja virei a rua e ele
+    /// ainda mostrava que eu tava la atras"): a 50 km/h, 1s de frame = 14m de atraso só
+    /// de cadência, somado ao delay de encode+rede+decode do painel dava 2-4s (~30-60m)
+    /// de posição defasada. O render CPU mede 1-6ms/frame em campo, então 3fps continua
+    /// barato; cada frame ainda vira keyframe H264 (ver `feedSyntheticFrame`) — o custo
+    /// real é rádio/encoder, e 3× ainda é ~7× menor que os 20fps do mirror normal.
+    /// Trabalha em conjunto com o dead-reckoning (`deadReckonedCoordinate`), que corrige
+    /// o resto da latência DESENHANDO a posição onde a moto deve estar AGORA.
+    private static let frameInterval: TimeInterval = 0.34
 
     /// Queue só pro TICK do timer (mesma lógica anti-contenção de main thread dos outros
     /// arquivos) — o render em si roda na MainActor: é síncrono, barato (poucos ms a
@@ -134,7 +138,7 @@ final class MapFrameSource {
     private func renderFrame() {
         guard let navigation else { logSkip("NavigationManager não configurado"); return }
         guard navigation.state == .navigating else { logSkip("navegação não está ativa (state=\(navigation.state))"); return }
-        guard let coordinate = navigation.currentCoordinate else { logSkip("sem coordenada atual (GPS ainda não entregou posição)"); return }
+        guard let location = navigation.lastLocation else { logSkip("sem coordenada atual (GPS ainda não entregou posição)"); return }
 
         let width = MirrorVideoPipeline.shared.currentTargetWidth
         let height = MirrorVideoPipeline.shared.currentTargetHeight
@@ -159,6 +163,10 @@ final class MapFrameSource {
             cachedRoute = nil
             cachedCoords = []
         }
+
+        // Entrada 26 (25º teste) — DEAD-RECKONING: desenha a posição onde a moto DEVE
+        // estar agora, não onde o GPS a viu por último (ver `deadReckonedCoordinate`).
+        let coordinate = Self.deadReckonedCoordinate(from: location, coords: cachedCoords)
 
         // Entrada (25) — rumo pela GEOMETRIA DA ROTA, não pelo course do GPS: no 24º teste
         // o mapa "ficava girando o tempo inteiro" — o course ruidoso girava o mundo a cada
@@ -202,9 +210,10 @@ final class MapFrameSource {
         }
     }
 
-    /// Fator da suavização exponencial do rumo (por frame, a 1fps). 0.45 ⇒ uma curva real
-    /// de 90° converge em ~4 frames (90→49→27→15→8) e o ruído de GPS de ±15° vira ±7° —
-    /// o mapa gira macio em vez de sacudir a cada leitura.
+    /// Fator da suavização exponencial do rumo (por frame). 0.45 ⇒ uma curva real de 90°
+    /// converge em ~4 frames (90→49→27→15→8) — a 3fps (entrada 26) isso é ~1.3s, giro
+    /// macio e responsivo; o alvo vem da geometria da rota (estável), então mais frames
+    /// não reintroduzem o ruído do course do GPS.
     private static let headingSmoothingFactor: CLLocationDirection = 0.45
 
     /// Distância máxima da rota pra confiar no rumo derivado dela; além disso o usuário
@@ -213,6 +222,113 @@ final class MapFrameSource {
     /// Quanto olhar À FRENTE na rota pra tirar o rumo — média de ~40m estabiliza
     /// micro-zigue-zagues da polyline sem atrasar curvas de verdade.
     private static let headingLookAheadMeters: Double = 40
+
+    // MARK: - Dead-reckoning (entrada 26, 25º teste — "já virei a rua e ele ainda
+    // mostrava que eu tava lá atrás")
+
+    /// Compensação da latência do pipeline (encode H264 + fila + pull do painel + decode
+    /// + refresh da tela): frames chegam ao olho do piloto ~1s depois de desenhados —
+    /// somar isso à idade do fix do GPS aproxima o desenho do "agora" real.
+    private static let pipelineLatencyCompensation: TimeInterval = 1.0
+    /// Teto da extrapolação. Fix de GPS parado há mais que isso = extrapolação viraria
+    /// chute (a moto pode ter parado num sinal); melhor desenhar atrasado que errado.
+    private static let maxDeadReckonSeconds: TimeInterval = 4.0
+    /// Abaixo de ~5 km/h não extrapola (manobra em pátio/parado: course e speed do GPS
+    /// ficam ruidosos demais pra confiar).
+    private static let minSpeedForDeadReckoning: CLLocationSpeed = 1.5
+
+    /// Extrapola a posição pela velocidade do GPS × (idade do fix + latência do pipeline,
+    /// capado). Na rota (<80m da polyline): projeta no segmento mais próximo e ANDA pela
+    /// própria polyline — a posição extrapolada segue as curvas da rua em vez de cortar
+    /// caminho em linha reta. Fora da rota: avança em linha reta pelo course do GPS.
+    /// A matemática de projeção duplica a de `routeHeading` de propósito (função
+    /// autocontida — sem compilador local, refatorar as duas num helper compartilhado
+    /// tem mais risco que a duplicação).
+    private static func deadReckonedCoordinate(
+        from location: CLLocation,
+        coords: [CLLocationCoordinate2D]
+    ) -> CLLocationCoordinate2D {
+        let origin = location.coordinate
+        let speed = location.speed
+        guard speed >= minSpeedForDeadReckoning else { return origin }
+        let age = max(0, Date().timeIntervalSince(location.timestamp))
+        let dt = min(age + pipelineLatencyCompensation, maxDeadReckonSeconds)
+        let advance = speed * dt
+
+        let mLat = 111_132.0
+        let mLon = 111_320.0 * cos(origin.latitude * .pi / 180)
+        func local(_ c: CLLocationCoordinate2D) -> (e: Double, n: Double) {
+            ((c.longitude - origin.longitude) * mLon,
+             (c.latitude - origin.latitude) * mLat)
+        }
+        func coordinate(e: Double, n: Double) -> CLLocationCoordinate2D {
+            CLLocationCoordinate2D(
+                latitude: origin.latitude + n / mLat,
+                longitude: origin.longitude + e / mLon
+            )
+        }
+
+        // Caso 1: na rota — projeta e anda `advance` metros pela polyline.
+        if coords.count >= 2 {
+            var bestSeg = -1
+            var bestT = 0.0
+            var bestD2 = Double.greatestFiniteMagnitude
+            var a = local(coords[0])
+            for i in 0..<(coords.count - 1) {
+                let b = local(coords[i + 1])
+                let vx = b.e - a.e
+                let vy = b.n - a.n
+                let len2 = vx * vx + vy * vy
+                let t = len2 > 0 ? max(0, min(1, -(a.e * vx + a.n * vy) / len2)) : 0
+                let cx = a.e + t * vx
+                let cy = a.n + t * vy
+                let d2 = cx * cx + cy * cy
+                if d2 < bestD2 {
+                    bestD2 = d2
+                    bestSeg = i
+                    bestT = t
+                }
+                a = b
+            }
+            if bestSeg >= 0, bestD2 <= offRouteThresholdMeters * offRouteThresholdMeters {
+                let segA = local(coords[bestSeg])
+                let segB = local(coords[bestSeg + 1])
+                var curE = segA.e + bestT * (segB.e - segA.e)
+                var curN = segA.n + bestT * (segB.n - segA.n)
+                var targetE = segB.e
+                var targetN = segB.n
+                var i = bestSeg
+                var remaining = advance
+                while remaining > 0 {
+                    let dx = targetE - curE
+                    let dy = targetN - curN
+                    let segLen = (dx * dx + dy * dy).squareRoot()
+                    if segLen >= remaining {
+                        if segLen > 0 {
+                            curE += dx / segLen * remaining
+                            curN += dy / segLen * remaining
+                        }
+                        remaining = 0
+                    } else {
+                        curE = targetE
+                        curN = targetN
+                        remaining -= segLen
+                        i += 1
+                        guard i + 1 < coords.count else { break } // fim da rota: para no destino
+                        let next = local(coords[i + 1])
+                        targetE = next.e
+                        targetN = next.n
+                    }
+                }
+                return coordinate(e: curE, n: curN)
+            }
+        }
+
+        // Caso 2: fora da rota (ou sem rota) — linha reta pelo course do GPS.
+        guard location.course >= 0 else { return origin }
+        let rad = location.course * .pi / 180
+        return coordinate(e: advance * sin(rad), n: advance * cos(rad))
+    }
 
     /// Rumo pelo trecho da rota mais próximo da posição (a cura do "girando o tempo
     /// inteiro" do 24º teste): acha o ponto mais próximo POR SEGMENTO (não por vértice —

@@ -95,6 +95,13 @@ private struct ConnectionTab: View {
                     }) {
                         Label("Desconectar", systemImage: "xmark.circle")
                     }
+
+                    // 25º teste: no campo, a única saída pra uma sessão travada era matar
+                    // o app inteiro. Este botão faz o mesmo por dentro (fecha as portas de
+                    // mirror → painel derruba a sessão → re-anuncia BLE → scan do zero).
+                    Button(action: { ble.userRequestedFullRestart() }) {
+                        Label("Reiniciar conexão (reset completo)", systemImage: "arrow.clockwise.circle")
+                    }
                 }
                 Section {
                     Text("Scan filtra pelo UUID de anúncio real do painel (6967) e, se "
@@ -115,7 +122,7 @@ private struct ConnectionTab: View {
 
     private var isBusy: Bool {
         switch ble.state {
-        case .scanning, .connecting, .discoveringServices, .handshaking, .connected:
+        case .scanning, .connecting, .discoveringServices, .handshaking, .connected, .connectedMirrorOnly:
             return true
         default:
             return false
@@ -130,6 +137,7 @@ private struct ConnectionTab: View {
         case .discoveringServices: return "Descobrindo serviços…"
         case .handshaking: return "Autenticando…"
         case .connected: return "Conectado"
+        case .connectedMirrorOnly: return "Conectado (só espelhamento — BLE caiu, vídeo segue)"
         case .disconnected(let reason): return "Desconectado" + (reason.map { " (\($0))" } ?? "")
         }
     }
@@ -153,8 +161,6 @@ private struct NavigationTab: View {
     @EnvironmentObject private var ble: BLEManager
     @Binding var showPanelView: Bool
     @State private var query: String = ""
-    @State private var results: [MKMapItem] = []
-    @State private var searchTask: Task<Void, Never>?
 
     var body: some View {
         NavigationView {
@@ -174,17 +180,33 @@ private struct NavigationTab: View {
             TextField("Buscar endereço ou lugar", text: $query)
                 .textFieldStyle(.roundedBorder)
                 .padding()
+                // Entrada 26 (25º teste): sugestões em TEMPO REAL a cada tecla, via
+                // MKLocalSearchCompleter (mesmo motor do app Mapas) — antes cada tecla
+                // disparava uma MKLocalSearch completa, lenta e sem ranking de "enquanto
+                // digito". OBS: MapKit é ONLINE — sem internet não há sugestão nem rota.
                 .onChange(of: query) { newValue in
-                    searchTask?.cancel()
-                    guard newValue.count > 2 else { results = []; return }
-                    searchTask = Task {
-                        let found = await navigation.search(query: newValue)
-                        if !Task.isCancelled { results = found }
+                    navigation.updateSearchQuery(newValue)
+                }
+                // Fallback: Enter sem escolher sugestão → busca completa e navega pro
+                // primeiro resultado (comportamento antigo, pré-autocomplete).
+                .onSubmit {
+                    let text = query
+                    guard !text.isEmpty else { return }
+                    navigation.requestAuthorization()
+                    Task {
+                        if let item = await navigation.search(query: text).first {
+                            await navigation.startNavigation(to: item)
+                        }
                     }
                 }
 
-            List(results.indices, id: \.self) { index in
-                let item = results[index]
+            // `enumerated()` congela (índice, elemento) juntos — indexar de volta em
+            // `navigation.searchSuggestions[i]` crasharia se o array mudar entre o diff
+            // da List e a render (muda a CADA tecla).
+            // (Closures em Swift NÃO fazem splat de tupla — o elemento chega como uma
+            // tupla (offset, element) única, daí o `pair` + `let` em vez de `_, s in`.)
+            List(Array(navigation.searchSuggestions.enumerated()), id: \.offset) { pair in
+                let suggestion = pair.element
                 Button {
                     // Pede o upgrade pra `.authorizedAlways` bem no momento em que a
                     // navegação começa — é o momento natural/recomendado pela Apple pra esse
@@ -193,12 +215,18 @@ private struct NavigationTab: View {
                     // `.whenInUse` inicial. Sem isso, guiar com o celular bloqueado não
                     // funciona (ver ESTADO_DO_PROJETO.md seção 7.7).
                     navigation.requestAuthorization()
-                    Task { await navigation.startNavigation(to: item) }
+                    Task {
+                        // A sugestão é só texto — resolve em MKMapItem (com coordenada)
+                        // antes de traçar a rota.
+                        if let item = await navigation.resolve(suggestion) {
+                            await navigation.startNavigation(to: item)
+                        }
+                    }
                 } label: {
                     VStack(alignment: .leading) {
-                        Text(item.name ?? "Sem nome")
-                        if let address = item.placemark.title {
-                            Text(address).font(.caption).foregroundStyle(.secondary)
+                        Text(suggestion.title)
+                        if !suggestion.subtitle.isEmpty {
+                            Text(suggestion.subtitle).font(.caption).foregroundStyle(.secondary)
                         }
                     }
                 }
@@ -337,87 +365,11 @@ private struct DebugTab: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
-                Section("Testes experimentais (painel) — 2026-09-10") {
-                    Text("Manda comandos isolados, sem precisar de rota GPS real — pra testar "
-                         + "em segundos, parado do lado da moto, se ALGUMA coisa muda na tela "
-                         + "do painel. Ver ESTADO_DO_PROJETO.md seção 7.9. Toque um botão, "
-                         + "observe o painel por ~2-3s, e marque acima o que viu.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                    Button("Guide ON (cmd 5, experimental)") {
-                        sendExperimental(try? ECPNavigation.buildGuideFrame(active: true),
-                                          marker: "TESTE: guide ON (cmd5) enviado")
-                    }
-                    Button("Guide OFF (cmd 5, experimental)") {
-                        sendExperimental(try? ECPNavigation.buildGuideFrame(active: false),
-                                          marker: "TESTE: guide OFF (cmd5) enviado")
-                    }
-                    Button("NaviInfo de teste (cmd 20, dados fake)") {
-                        let info = ECPNavigation.NaviInfo(
-                            status: .navigating, crossCode: 1, crossDestDis: 100,
-                            roadName: "TESTE MOTOBRIDGE", speedKmh: 42, remainDis: 1234,
-                            remainTimeSeconds: 300
-                        )
-                        sendExperimental(try? ECPNavigation.buildFrame(info),
-                                          marker: "TESTE: NaviInfo fake (cmd20) enviado")
-                    }
-                    Button("Fim de navegação (NAVI_END, isolado)") {
-                        sendExperimental(try? ECPNavigation.buildEndNavigationFrame(),
-                                          marker: "TESTE: NAVI_END isolado enviado")
-                    }
-                    if ble.state != .connected {
-                        Text("Conecte no painel primeiro (aba Conexão) — os botões acima não "
-                             + "fazem nada sem uma conexão BLE ativa.")
-                            .font(.footnote)
-                            .foregroundStyle(.orange)
-                    }
-                }
-                Section("Roadmap: clima / altitude / GPS (cmd 2/86, 7, 87) — 2026-09-10") {
-                    Text("Payload byte-exato do decompilado (`PacketBuilder_rl_d`), mas NUNCA "
-                         + "testado contra o painel real. Valores fixos só pra ver se o painel "
-                         + "reage a algo — não representam dado real ainda. Ver "
-                         + "ESTADO_DO_PROJETO.md seção 9.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                    Button("Clima de teste (cmd 2)") {
-                        let info = ECPWeather.WeatherInfo(
-                            name: "Ensolarado", typeCode: 1, windLevel: 2, windDirection: 3,
-                            temperature: 28, humidity: 60
-                        )
-                        sendExperimental(try? ECPWeather.buildFrame(info),
-                                          marker: "TESTE: clima (cmd2) enviado")
-                    }
-                    Button("Clima de teste — variante update (cmd 86)") {
-                        let info = ECPWeather.WeatherInfo(
-                            name: "Ensolarado", typeCode: 1, windLevel: 2, windDirection: 3,
-                            temperature: 28, humidity: 60
-                        )
-                        sendExperimental(try? ECPWeather.buildUpdateFrame(info),
-                                          marker: "TESTE: clima update (cmd86) enviado")
-                    }
-                    Button("Altitude de teste (cmd 7, 800m)") {
-                        sendExperimental(try? ECPAltitude.buildFrame(meters: 800),
-                                          marker: "TESTE: altitude (cmd7) enviado")
-                    }
-                    Button("GPS de teste (cmd 87)") {
-                        let position = ECPGps.Position(
-                            longitude: -46.633309, latitude: -23.550520, altitude: 760,
-                            locationName: "TESTE MOTOBRIDGE"
-                        )
-                        sendExperimental(try? ECPGps.buildFrame(position),
-                                          marker: "TESTE: GPS (cmd87) enviado")
-                    }
-                    Button("Mensagem genérica de teste (cmd 85)") {
-                        sendExperimental(try? ECPGenericMessage.buildFrame("TESTE MOTOBRIDGE"),
-                                          marker: "TESTE: mensagem genérica (cmd85) enviado")
-                    }
-                    if ble.state != .connected {
-                        Text("Conecte no painel primeiro (aba Conexão) — os botões acima não "
-                             + "fazem nada sem uma conexão BLE ativa.")
-                            .font(.footnote)
-                            .foregroundStyle(.orange)
-                    }
-                }
+                // Seções de botões experimentais BLE (cmd 5/20/NAVI_END e cmd 2/86/7/87/85)
+                // removidas em 2026-09-11 a pedido do usuário (25º teste): nenhum desses
+                // comandos jamais produziu reação no painel em nenhum teste de campo. Os
+                // builders (ECPWeather/ECPAltitude/ECPGps/ECPGenericMessage) continuam no
+                // pacote MotoBridgeProtocol caso um firmware futuro os suporte.
                 Section("Marcar o que você está vendo agora") {
                     ForEach(quickMarkers, id: \.self) { marker in
                         Button(marker) {
@@ -478,15 +430,6 @@ private struct DebugTab: View {
                 ActivityView(activityItems: [export.url])
             }
         }
-    }
-
-    /// Manda um frame de teste isolado e já deixa uma MARCA no log com o mesmo timestamp —
-    /// facilita correlacionar depois "que botão foi apertado" com "o que mudou na tela",
-    /// sem depender só do TX cru (que mostra o comando mas não a intenção do teste).
-    private func sendExperimental(_ frame: [UInt8]?, marker: String) {
-        guard let frame else { return }
-        ble.send(frame)
-        logger.logMarker(marker)
     }
 }
 

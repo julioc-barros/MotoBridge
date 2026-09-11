@@ -303,6 +303,81 @@ public final class MirrorStreamListener {
     private var connectionPorts: [ObjectIdentifier: UInt16] = [:]
     private static let requiredMirrorPorts: Set<UInt16> = [10920, 10921, 10922]
 
+    // MARK: - Saúde da sessão de mirror (entrada 26, 25º teste)
+    //
+    // ACHADO-CHAVE do 25º teste: o BLE cai (CBErrorDomain code=6) minutos depois do
+    // bloqueio, mas a sessão de mirror WiFi sobrevive SOZINHA por 10+ min (painel puxando
+    // ~21 req/s na 10920, heartbeat na 10921) — e o painel NÃO re-anuncia BLE enquanto a
+    // sessão de mirror dele está viva. O scan de reconexão rodou 10 min sem achar nada; a
+    // única saída era matar o app (o que fecha os listeners → painel derruba a sessão →
+    // volta a anunciar). Estes campos dão ao BLEManager a visão de "a sessão de mirror
+    // está viva?" pra: (a) NÃO escanear à toa enquanto ela vive (estado
+    // `.connectedMirrorOnly`), e (b) disparar o reset completo (fechar/reabrir listeners,
+    // o "matar o app sem matar o app") assim que ela morrer.
+
+    /// Timestamp do último byte RECEBIDO do painel em qualquer porta de mirror — o painel
+    /// saudável manda tráfego contínuo (pulls ~21/s na 10920, heartbeat 1/s na 10921),
+    /// então silêncio prolongado = sessão morta, mesmo que o TCP ainda não tenha
+    /// reportado `.failed` (keepalive TCP leva ~50s no pior caso).
+    private var lastPanelRxDate: Date?
+    /// `true` = a morte da sessão atual já foi reportada ao BLEManager;
+    /// rearmado quando tráfego novo chega OU após `deathReportRearmSeconds` (se a
+    /// primeira recuperação — ex.: re-convite via BLE — falhou em silêncio, o watchdog
+    /// reporta de novo e a próxima tentativa escala pro reset completo).
+    private var sessionDeathReported = false
+    /// Momento do último reporte de morte — base do rearme automático acima.
+    private var lastDeathReportAt: Date?
+    /// Espera entre reportes repetidos da MESMA morte de sessão (dá tempo da tentativa
+    /// de recuperação anterior surtir efeito antes de escalar).
+    private static let deathReportRearmSeconds: TimeInterval = 30.0
+    /// Watchdog da sessão (5 em 5s) — criado em `start()`, cancelado em `stop()`.
+    private var sessionWatchdogTimer: DispatchSourceTimer?
+    /// Janela de silêncio pra declarar a sessão morta. 12s = ~250 pulls perdidos do
+    /// painel — folga sobre qualquer pausa legítima observada em campo.
+    private static let sessionSilenceTimeout: TimeInterval = 12.0
+
+    /// Sessão de mirror considerada VIVA: listeners abertos + pelo menos uma conexão do
+    /// painel + tráfego recebido há menos de `sessionSilenceTimeout`. Consultado pelo
+    /// `BLEManager` quando o BLE cai (25º teste: se isto é true, escanear é inútil).
+    var isMirrorSessionAlive: Bool {
+        guard started, !connections.isEmpty, let last = lastPanelRxDate else { return false }
+        return Date().timeIntervalSince(last) < Self.sessionSilenceTimeout
+    }
+
+    /// Listeners abertos? Usado pela escalada do scan no `BLEManager` (se um scan roda
+    /// ~20s sem achar o painel E os listeners ainda estão abertos, provavelmente o painel
+    /// está preso numa sessão zumbi conosco — o reset completo fecha as portas e o força
+    /// a re-anunciar BLE).
+    var isStarted: Bool { started }
+
+    private func startSessionWatchdog() {
+        sessionWatchdogTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: Self.networkQueue)
+        timer.schedule(deadline: .now() + 5.0, repeating: 5.0)
+        timer.setEventHandler { [weak self] in
+            Task { @MainActor in
+                guard let self, self.started else { return }
+                // Só vigia depois que o painel já mandou ALGO nesta sessão de listeners —
+                // antes disso, silêncio é o estado normal (esperando o painel conectar).
+                guard let last = self.lastPanelRxDate else { return }
+                let silence = Date().timeIntervalSince(last)
+                guard silence > Self.sessionSilenceTimeout else { return }
+                if self.sessionDeathReported {
+                    // Já reportamos esta morte — rearma só depois da janela de rearme,
+                    // pra não martelar o BLEManager a cada tick de 5s.
+                    guard let lastReport = self.lastDeathReportAt,
+                          Date().timeIntervalSince(lastReport) > Self.deathReportRearmSeconds else { return }
+                }
+                self.sessionDeathReported = true
+                self.lastDeathReportAt = Date()
+                FrameLogger.shared.logEvent(String(format: "MirrorStream: WATCHDOG — sessão de mirror morta (%.0fs sem tráfego do painel em nenhuma porta) — pedindo recuperação ao BLEManager", silence))
+                BLEManager.shared?.mirrorSessionRecoveryNeeded(reason: "watchdog: \(Int(silence))s sem tráfego do painel")
+            }
+        }
+        timer.resume()
+        sessionWatchdogTimer = timer
+    }
+
     /// Parâmetros negociados no `ReqConfigCapture` (cmdType=16, 10921) — usados pra ligar o
     /// `MirrorVideoPipeline` quando `cmdType=112` chega. Defaults são um chute seguro caso
     /// por algum motivo a 112 chegue antes da 16 (não deveria, mas não custa proteger).
@@ -325,6 +400,7 @@ public final class MirrorStreamListener {
         for channel in Self.channels {
             startListener(for: channel)
         }
+        startSessionWatchdog()
     }
 
     public func stop() {
@@ -349,6 +425,11 @@ public final class MirrorStreamListener {
         pxcHeartbeatBeatCount = 0
         reconnectGraceTimer?.cancel()
         reconnectGraceTimer = nil
+        sessionWatchdogTimer?.cancel()
+        sessionWatchdogTimer = nil
+        lastPanelRxDate = nil
+        sessionDeathReported = false
+        lastDeathReportAt = nil
         FrameLogger.shared.logEvent("MirrorStreamListener: portas fechadas")
     }
 
@@ -470,8 +551,11 @@ public final class MirrorStreamListener {
                     FrameLogger.shared.logEvent("MirrorStream: painel reconectou SOZINHO nas 3 portas dentro da janela de graça — re-convite completo dispensado (supportMirrorReconnect)")
                     return
                 }
-                FrameLogger.shared.logEvent("MirrorStream: janela de graça expirou com portas vivas \(livePorts.sorted()) (precisa \(Self.requiredMirrorPorts.sorted())) — pedindo re-convite completo ao BLEManager")
-                BLEManager.shared?.reconnectMirrorBridge()
+                FrameLogger.shared.logEvent("MirrorStream: janela de graça expirou com portas vivas \(livePorts.sorted()) (precisa \(Self.requiredMirrorPorts.sorted())) — pedindo recuperação ao BLEManager")
+                // 25º teste: se o BLE também caiu, `reconnectMirrorBridge()` era um beco sem
+                // saída (guard `state == .connected`). Agora a decisão de re-convite vs reset
+                // completo é do BLEManager, que sabe o estado do BLE.
+                BLEManager.shared?.mirrorSessionRecoveryNeeded(reason: "janela de graça expirou — portas vivas \(livePorts.sorted())")
             }
         }
         timer.resume()
@@ -486,6 +570,10 @@ public final class MirrorStreamListener {
                 guard let self else { return }
                 let id = ObjectIdentifier(connection)
                 if let data, !data.isEmpty {
+                    // Saúde da sessão (25º teste): qualquer byte do painel rearma o watchdog.
+                    self.lastPanelRxDate = Date()
+                    self.sessionDeathReported = false
+                    self.lastDeathReportAt = nil
                     var buffer = self.recvBuffers[id] ?? Data()
                     buffer.append(data)
                     self.recvBuffers[id] = buffer
