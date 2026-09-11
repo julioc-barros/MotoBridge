@@ -153,25 +153,57 @@ struct PanelView: View {
 /// Helpers de orientação — dependem do `AppDelegate.orientationMask` (ver
 /// `MotoBridgeApp.swift`) pro iOS aceitar a mudança, e do `requestGeometryUpdate` (iOS 16+)
 /// pra aplicá-la imediatamente sem esperar o usuário girar o aparelho.
+///
+/// HISTÓRICO (21º teste — "a maioria das vezes ele envia de forma vertical"): a versão
+/// anterior chamava `requestGeometryUpdate` ANTES de `setNeedsUpdateOfSupportedInterfaceOrientations`,
+/// então o sistema avaliava o pedido com o conjunto de orientações ANTIGO ainda em vigor e
+/// recusava — o log de campo capturou exatamente isso: "Requested: landscapeRight;
+/// Supported: portrait". E só cutucava o rootViewController: o PanelView vive num
+/// fullScreenCover, cujo VC apresentado também precisa do `setNeedsUpdate...`. Ordem
+/// corrigida (mask → setNeedsUpdate na cadeia inteira → requestGeometryUpdate) + uma
+/// re-tentativa 400ms depois caso o sistema ainda recuse na primeira (transição do
+/// fullScreenCover em andamento).
 @MainActor
 enum PanelOrientation {
     static func enterLandscape() {
         AppDelegate.orientationMask = .landscapeRight
-        apply(.landscapeRight)
+        apply(.landscapeRight, retryOnFailure: true)
     }
 
     static func exitToPortrait() {
         AppDelegate.orientationMask = .portrait
-        apply(.portrait)
+        apply(.portrait, retryOnFailure: true)
     }
 
-    private static func apply(_ mask: UIInterfaceOrientationMask) {
+    private static func apply(_ mask: UIInterfaceOrientationMask, retryOnFailure: Bool) {
         guard let scene = UIApplication.shared.connectedScenes
             .compactMap({ $0 as? UIWindowScene }).first else { return }
+
+        // 1º: avisar TODA a cadeia de VCs (root + apresentados — o fullScreenCover do modo
+        // painel é um presentedViewController) que o conjunto suportado mudou. Precisa vir
+        // ANTES do requestGeometryUpdate, senão o pedido é avaliado contra o conjunto velho.
+        var vc = scene.keyWindow?.rootViewController
+        while let current = vc {
+            current.setNeedsUpdateOfSupportedInterfaceOrientations()
+            vc = current.presentedViewController
+        }
+
+        // 2º: pedir a rotação imediata.
         scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { error in
             FrameLogger.shared.logEvent("PanelView: requestGeometryUpdate falhou — \(error.localizedDescription)")
+            guard retryOnFailure else { return }
+            // Falha típica: onAppear dispara no meio da transição do fullScreenCover e o
+            // sistema ainda não reavaliou o conjunto suportado. Re-tenta uma vez, sem novo
+            // retry (evita loop se a orientação for recusada por outro motivo).
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 400_000_000)
+                // Só re-tenta se a máscara pedida ainda é a vigente (o usuário pode já
+                // ter saído do modo painel nesse meio tempo).
+                guard AppDelegate.orientationMask == mask else { return }
+                FrameLogger.shared.logEvent("PanelView: re-tentando requestGeometryUpdate (\(mask == .portrait ? "portrait" : "landscape"))")
+                apply(mask, retryOnFailure: false)
+            }
         }
-        scene.keyWindow?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
     }
 }
 

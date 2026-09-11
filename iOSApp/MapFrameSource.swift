@@ -4,73 +4,74 @@ import CoreLocation
 import UIKit
 import MotoBridgeProtocol
 
-/// Fonte de frames SINTÉTICOS (snapshots de mapa, não a tela real) pro `MirrorVideoPipeline`
-/// quando o app vai pra background com navegação ativa — ver ESTADO_DO_PROJETO.md changelog
-/// "(15)".
+/// Fonte de frames SINTÉTICOS pro `MirrorVideoPipeline` quando o app vai pra background
+/// com navegação ativa — ver ESTADO_DO_PROJETO.md changelog "(15)" (versão original com
+/// `MKMapSnapshotter`) e "(22)" (esta reescrita, Fase 2 Degrau A do
+/// PLANO_FEATURES_POS_ESTABILIDADE.md).
 ///
-/// LIMITAÇÃO CRÍTICA — leia antes de assumir que isso "resolve navegação com celular
-/// bloqueado" por completo: `RPScreenRecorder` (captura in-app, SEM Broadcast Upload
-/// Extension — ver comentário no topo de `MirrorVideoPipeline.swift`, decisão arquitetural já
-/// tomada e não reconsiderada aqui) só funciona com o app em FOREGROUND. Este arquivo NÃO
-/// contorna isso pra abrir a ponte de mirror do ZERO com o celular já bloqueado — comandos BLE
-/// isolados (cmd 20/COMMAND_NAVIGATE, cmd 5/COMMAND_GUIDE) nunca foram confirmados a tirar o
-/// painel da tela de QR sozinhos (ver ESTADO_DO_PROJETO.md seção 7.9, "Resumo pra próxima
-/// sessão de teste"). O que isso FAZ: se o mirror JÁ estava ativo (painel já recebendo vídeo
-/// real, keyframe do ReplayKit já entregue) e o usuário bloqueia o celular DEPOIS disso,
-/// `MirrorVideoPipeline` troca a fonte de frames de ReplayKit (que para de entregar frames em
-/// background) por snapshots de `MKMapSnapshotter` (funciona headless, sem precisar de tela
-/// renderizada) + overlay de texto com a manobra atual — mantendo o painel com ALGUMA
-/// informação útil em vez de congelar. Assim que o celular desbloqueia,
-/// `MirrorVideoPipeline.handleForeground()` (já existente) troca de volta pro ReplayKit real.
-/// NÃO VALIDADO em teste de campo ainda — ver ESTADO_DO_PROJETO.md.
+/// POR QUE NÃO USA MAIS `MKMapSnapshotter` (20º/21º testes): o snapshotter renderiza via
+/// GPU/Metal, e o iOS restringe GPU em background — no 20º teste o log capturou "snapshot
+/// pendurado há 5s sem completar (nem sucesso nem erro)", exatamente o sintoma previsto.
+/// Resultado em campo: bloqueou o celular → 0 frames sintéticos → painel starved → sessão
+/// morta → tela de QR. Esta versão desenha o frame inteiro com Core Graphics puro
+/// (CPU-only, sem Metal em NENHUM ponto do caminho sintético — ver também o path CPU de
+/// `MirrorVideoPipeline.feedSyntheticFrame`): fundo escuro + polyline da rota (projeção
+/// equiretangular local, course-up) + marcador de posição + sidebar com manobra/
+/// distância/via/ETA/velocidade — o mesmo conteúdo do `PanelView`, redesenhado sem UIKit
+/// de tela. O risco restante da Fase 2 (o VTCompressionSession de hardware codificar em
+/// background) fica instrumentado no pipeline — o 22º teste é o spike.
+///
+/// LIMITAÇÃO que CONTINUA valendo: isto NÃO abre a ponte de mirror do zero com o celular
+/// já bloqueado — só mantém vivo um mirror que JÁ estava entregando vídeo quando o app
+/// foi pra background (gate em `NavigationManager.handleDidEnterBackground()` via
+/// `hasDeliveredVideo`).
 @MainActor
 final class MapFrameSource {
     static let shared = MapFrameSource()
 
-    /// Intervalo entre snapshots — `MKMapSnapshotter` não é rápido (tipicamente
-    /// 200-800ms por snapshot num iPhone) e não faz sentido gerar mais rápido do que o
-    /// painel consegue mostrar algo útil; 1 frame/s é uma escolha pragmática pro fallback
-    /// (bem mais devagar que os ~20fps do ReplayKit, mas o conteúdo — mapa + texto — muda
-    /// devagar também).
-    private static let snapshotInterval: TimeInterval = 1.0
+    /// 1 frame/s — o conteúdo (mapa + texto) muda devagar e cada frame sintético vira um
+    /// keyframe H264 (ver `feedSyntheticFrame`); mais rápido que isso só gastaria CPU/
+    /// rádio. O render CPU leva poucos ms (medido e logado abaixo), então a cadência é
+    /// limitada por escolha, não por custo.
+    private static let frameInterval: TimeInterval = 1.0
 
-    /// Queue dedicada — mesma lógica de "não competir com a main thread" já aplicada em
-    /// `MirrorStreamListener`/`BLEManager` (ver comentários lá, hipótese do Bug B).
-    private let queue = DispatchQueue(label: "com.motobridge.mirror.mapsnapshot", qos: .utility)
+    /// Queue só pro TICK do timer (mesma lógica anti-contenção de main thread dos outros
+    /// arquivos) — o render em si roda na MainActor: é síncrono, barato (poucos ms a
+    /// 1fps) e evita qualquer risco de concorrência com `NavigationManager`/pipeline
+    /// (ambos @MainActor). Sem compilador local, simplicidade > paralelismo aqui.
+    private let queue = DispatchQueue(label: "com.motobridge.mirror.mapframe", qos: .utility)
 
     private weak var navigation: NavigationManager?
     private var timer: DispatchSourceTimer?
     private var isRunning = false
-    private var snapshotInFlight = false
 
-    // MARK: - Instrumentação (19º teste de campo, 2026-09-11)
-    // O modo sintético rodou por ~8s em background e NÃO entregou NENHUM frame (83 pedidos
-    // do painel, 83 "sem frame") — e sem nenhuma linha de log explicando por quê: todos os
-    // caminhos de saída silenciosa de `takeSnapshot()` eram mudos. Suspeito principal: o
-    // `MKMapSnapshotter` renderiza via GPU/Metal, e o iOS restringe GPU em background — o
-    // snapshot pode nunca completar (nem sucesso nem erro), deixando `snapshotInFlight`
-    // travado em `true` pra sempre e todos os ticks seguintes retornando mudos. As três
-    // adições abaixo transformam esse silêncio em evidência de log pro próximo teste:
-    // (a) log do MOTIVO de cada skip (só quando o motivo muda, sem spam), (b) timeout de
-    // 5s destravando `snapshotInFlight` pendurado, (c) log do 1º frame entregue + a cada 10.
-    private var snapshotStartedAt: Date?
-    private static let snapshotStuckTimeout: TimeInterval = 5.0
+    /// Cache das coordenadas da rota — extrair polyline é O(n) e a rota só muda quando o
+    /// `NavigationManager` troca o objeto `MKRoute` inteiro (mesma comparação por
+    /// identidade do `PanelView`).
+    private var cachedRoute: MKRoute?
+    private var cachedCoords: [CLLocationCoordinate2D] = []
+
+    /// Último rumo confiável — quando o GPS reporta course -1 (parado num sinal), mantém
+    /// o rumo anterior em vez de pular pro norte (mesma decisão do `PanelView`).
+    private var lastHeading: CLLocationDirection = 0
+
+    // Instrumentação (herdada da entrada (19), adaptada): motivo de skip logado só quando
+    // MUDA; contagem de frames entregues (1º + a cada 10); duração do render CPU logada
+    // junto — evidência direta pro spike da Fase 2 ("o render CPU funciona em background?
+    // quanto custa?").
     private var lastSkipReason: String?
     private var framesFed = 0
 
-    /// Loga um motivo de skip só quando ele MUDA (evita 1 linha/s de spam no ring buffer).
     private func logSkip(_ reason: String) {
         guard reason != lastSkipReason else { return }
         lastSkipReason = reason
-        FrameLogger.shared.logEvent("MapFrameSource: pulando snapshot — \(reason)")
+        FrameLogger.shared.logEvent("MapFrameSource: pulando frame — \(reason)")
     }
 
     private init() {}
 
     /// Injeta a referência ao `NavigationManager` — chamado uma vez em
-    /// `MotoBridgeApp.init()` (mesmo padrão que `TelemetryStore`/`NavigationManager`
-    /// recebem `bleManager` injetado). `weak` porque quem é dono do ciclo de vida é o
-    /// `@StateObject` em `MotoBridgeApp`, não este singleton.
+    /// `MotoBridgeApp.init()`. `weak` porque o dono do ciclo de vida é o `@StateObject`.
     func configure(navigation: NavigationManager) {
         self.navigation = navigation
     }
@@ -83,13 +84,11 @@ final class MapFrameSource {
             return
         }
         isRunning = true
-        FrameLogger.shared.logEvent("MapFrameSource: iniciando snapshots sintéticos de mapa (fallback pra celular bloqueado)")
+        FrameLogger.shared.logEvent("MapFrameSource: iniciando frames sintéticos CPU-only (Fase 2 Degrau A — sem MKMapSnapshotter/GPU)")
         scheduleNext()
     }
 
-    /// Idempotente. Chamado por `NavigationManager.handleWillEnterForeground()` (e
-    /// indiretamente sempre que `MirrorVideoPipeline.stop()` roda, via
-    /// `exitSyntheticMode()` — mas por segurança quem inicia o timer é só quem para ele).
+    /// Idempotente. Chamado por `NavigationManager.handleWillEnterForeground()`.
     func stop() {
         guard isRunning else { return }
         isRunning = false
@@ -98,147 +97,336 @@ final class MapFrameSource {
         FrameLogger.shared.logEvent("MapFrameSource: parado (\(framesFed) frames sintéticos entregues nesta ativação)")
         framesFed = 0
         lastSkipReason = nil
-        snapshotInFlight = false
-        snapshotStartedAt = nil
     }
 
     private func scheduleNext() {
         guard isRunning else { return }
         let t = DispatchSource.makeTimerSource(queue: queue)
-        t.schedule(deadline: .now() + Self.snapshotInterval)
+        t.schedule(deadline: .now() + Self.frameInterval)
         t.setEventHandler { [weak self] in
             Task { @MainActor in
-                self?.captureAndScheduleNext()
+                self?.renderAndScheduleNext()
             }
         }
         timer = t
         t.resume()
     }
 
-    private func captureAndScheduleNext() {
+    private func renderAndScheduleNext() {
         guard isRunning else { return }
-        takeSnapshot()
+        renderFrame()
         scheduleNext()
     }
 
-    private func takeSnapshot() {
-        // Destrava um snapshot "pendurado" (completion do MKMapSnapshotter nunca chamada —
-        // ver bloco de instrumentação no topo): sem isso, um único snapshot que nunca
-        // completa em background silencia o fallback inteiro pra sempre.
-        if snapshotInFlight, let startedAt = snapshotStartedAt,
-           Date().timeIntervalSince(startedAt) > Self.snapshotStuckTimeout {
-            FrameLogger.shared.logEvent("MapFrameSource: snapshot pendurado há \(Int(Date().timeIntervalSince(startedAt)))s sem completar (nem sucesso nem erro) — destravando e tentando de novo. Se isso se repetir em background, é a restrição de GPU/Metal do iOS (ver Fase 2 do plano)")
-            snapshotInFlight = false
-            snapshotStartedAt = nil
-        }
-        guard !snapshotInFlight else { logSkip("snapshot anterior ainda em andamento"); return }
-        guard isRunning else { return }
+    private func renderFrame() {
         guard let navigation else { logSkip("NavigationManager não configurado"); return }
         guard navigation.state == .navigating else { logSkip("navegação não está ativa (state=\(navigation.state))"); return }
         guard let coordinate = navigation.currentCoordinate else { logSkip("sem coordenada atual (GPS ainda não entregou posição)"); return }
-        lastSkipReason = nil
-        snapshotInFlight = true
-        snapshotStartedAt = Date()
 
         let width = MirrorVideoPipeline.shared.currentTargetWidth
         let height = MirrorVideoPipeline.shared.currentTargetHeight
         guard width > 0, height > 0 else {
-            snapshotInFlight = false
-            snapshotStartedAt = nil
             logSkip("pipeline sem dimensões alvo (width=\(width), height=\(height))")
             return
         }
-        let size = CGSize(width: CGFloat(width), height: CGFloat(height))
+        lastSkipReason = nil
 
-        let options = MKMapSnapshotter.Options()
-        options.size = size
-        options.scale = 1
-        options.showsBuildings = false
-        options.pointOfInterestFilter = .excludingAll
-        // Câmera "de cabeça pra cima" (heading = rumo atual) quando disponível — mais
-        // parecido com um app de navegação de verdade; sem rumo confiável, cai pro norte
-        // fixo (heading=0), que ainda funciona, só menos natural.
-        let heading = navigation.currentHeading ?? 0
-        options.camera = MKMapCamera(lookingAtCenter: coordinate, fromDistance: 400, pitch: 0, heading: heading)
+        if let heading = navigation.currentHeading, heading >= 0 {
+            lastHeading = heading
+        }
 
-        // Snapshot da manobra atual JÁ mandada pro painel via BLE (cmd 20) — reaproveita
-        // os mesmos dados, não inventa nada novo, só apresenta visualmente o que a
-        // navegação já está enviando por baixo.
-        let info = navigation.lastSentInfo
+        // Cache da rota por identidade (ver comentário de `cachedRoute`).
+        if let route = navigation.route, route !== cachedRoute {
+            let polyline = route.polyline
+            var coords = [CLLocationCoordinate2D](
+                repeating: kCLLocationCoordinate2DInvalid,
+                count: polyline.pointCount
+            )
+            polyline.getCoordinates(&coords, range: NSRange(location: 0, length: polyline.pointCount))
+            cachedRoute = route
+            cachedCoords = coords
+        } else if navigation.route == nil {
+            cachedRoute = nil
+            cachedCoords = []
+        }
 
-        let snapshotter = MKMapSnapshotter(options: options)
-        snapshotter.start(with: queue) { [weak self] snapshot, error in
-            Task { @MainActor in
-                guard let self else { return }
-                self.snapshotInFlight = false
-                self.snapshotStartedAt = nil
-                guard self.isRunning else { return }
-                guard let snapshot, error == nil else {
-                    if let error {
-                        FrameLogger.shared.logEvent("MapFrameSource: snapshot falhou — \(error.localizedDescription)")
-                    }
-                    return
-                }
-                let composed = Self.composeFrame(snapshot: snapshot, size: size, info: info)
-                MirrorVideoPipeline.shared.feedSyntheticFrame(composed)
-                self.framesFed += 1
-                if self.framesFed == 1 || self.framesFed % 10 == 0 {
-                    FrameLogger.shared.logEvent("MapFrameSource: frame sintético nº \(self.framesFed) entregue ao pipeline")
-                }
-            }
+        let started = Date()
+        let image = Self.composeFrame(
+            size: CGSize(width: CGFloat(width), height: CGFloat(height)),
+            center: coordinate,
+            heading: lastHeading,
+            routeCoords: cachedCoords,
+            info: navigation.lastSentInfo
+        )
+        MirrorVideoPipeline.shared.feedSyntheticFrame(image)
+        framesFed += 1
+        if framesFed == 1 || framesFed % 10 == 0 {
+            let ms = Int(Date().timeIntervalSince(started) * 1000)
+            FrameLogger.shared.logEvent("MapFrameSource: frame sintético nº \(framesFed) entregue (render CPU em \(ms)ms)")
         }
     }
 
-    /// Desenha um marcador da posição atual (sempre no centro — a câmera do snapshot já
-    /// está centrada em `navigation.currentCoordinate`) + uma faixa inferior com a
-    /// manobra atual (nome da via + distância + velocidade), reaproveitando o mesmo
-    /// `ECPNavigation.NaviInfo` que já mandamos pro painel via BLE.
-    private static func composeFrame(snapshot: MKMapSnapshotter.Snapshot, size: CGSize, info: ECPNavigation.NaviInfo?) -> UIImage {
+    // MARK: - Desenho (Core Graphics puro, sem Metal)
+
+    private static let sidebarWidth: CGFloat = 230
+    /// Alcance vertical visível do mapa em metros — ~500m de estrada à frente dá contexto
+    /// suficiente a 1fps sem deixar a polyline fina demais.
+    private static let visibleSpanMeters: CGFloat = 500
+    /// Máximo de pontos desenhados da polyline — rotas longas têm milhares; decimar por
+    /// stride mantém o desenho O(600) sem mudar a forma visível da rota.
+    private static let maxDrawnRoutePoints = 600
+
+    /// Layout espelha o `PanelView` (sidebar de manobra à esquerda, mapa à direita) — o
+    /// motociclista vê a MESMA organização de tela com o celular aberto ou bloqueado, só
+    /// muda a fidelidade do mapa.
+    private static func composeFrame(
+        size: CGSize,
+        center: CLLocationCoordinate2D,
+        heading: CLLocationDirection,
+        routeCoords: [CLLocationCoordinate2D],
+        info: ECPNavigation.NaviInfo?
+    ) -> UIImage {
         let format = UIGraphicsImageRendererFormat()
-        format.scale = 1
+        format.scale = 1 // pixels puros — o pipeline espera exatamente width×height
         let renderer = UIGraphicsImageRenderer(size: size, format: format)
         return renderer.image { ctx in
-            snapshot.image.draw(at: .zero)
+            let cg = ctx.cgContext
 
-            let dotRadius: CGFloat = 8
-            let center = CGPoint(x: size.width / 2, y: size.height / 2)
-            let dotRect = CGRect(x: center.x - dotRadius, y: center.y - dotRadius, width: dotRadius * 2, height: dotRadius * 2)
-            let dotPath = UIBezierPath(ovalIn: dotRect)
-            UIColor.systemBlue.setFill()
-            dotPath.fill()
-            ctx.cgContext.setStrokeColor(UIColor.white.cgColor)
-            ctx.cgContext.setLineWidth(2)
-            dotPath.stroke()
+            // Fundo: sidebar preta, área de mapa cinza bem escuro (distinguível da sidebar).
+            UIColor.black.setFill()
+            cg.fill(CGRect(origin: .zero, size: size))
+            let mapRect = CGRect(x: sidebarWidth, y: 0, width: size.width - sidebarWidth, height: size.height)
+            UIColor(white: 0.12, alpha: 1).setFill()
+            cg.fill(mapRect)
 
-            // Selo pequeno deixando claro que é o fallback de mapa (não o mirror real da
-            // tela) — evita o usuário confundir uma troca repentina de UI no painel com
-            // uma trava/bug.
+            drawMap(cg, mapRect: mapRect, center: center, heading: heading, routeCoords: routeCoords)
+            drawSidebar(size: size, info: info)
+
+            // Selo do modo (mesma função da versão antiga: deixar claro no painel que é o
+            // fallback de celular bloqueado, não o mirror real travado).
             let badgeAttrs: [NSAttributedString.Key: Any] = [
                 .font: UIFont.systemFont(ofSize: 12, weight: .semibold),
                 .foregroundColor: UIColor.yellow,
                 .backgroundColor: UIColor.black.withAlphaComponent(0.6),
             ]
-            (" modo mapa (celular bloqueado) " as NSString).draw(at: CGPoint(x: 8, y: 8), withAttributes: badgeAttrs)
+            (" modo mapa (celular bloqueado) " as NSString)
+                .draw(at: CGPoint(x: mapRect.minX + 8, y: 8), withAttributes: badgeAttrs)
+        }
+    }
 
-            guard let info else { return }
-            let bandHeight: CGFloat = 56
-            let bandRect = CGRect(x: 0, y: size.height - bandHeight, width: size.width, height: bandHeight)
-            UIColor.black.withAlphaComponent(0.65).setFill()
-            ctx.fill(bandRect)
+    /// Rota + posição em projeção equiretangular local (bom o bastante pra uma janela de
+    /// ~500m: o erro de curvatura da Terra nessa escala é sub-pixel), rotacionada pra
+    /// course-up (rumo atual aponta pra cima, como todo app de navegação).
+    private static func drawMap(
+        _ cg: CGContext,
+        mapRect: CGRect,
+        center: CLLocationCoordinate2D,
+        heading: CLLocationDirection,
+        routeCoords: [CLLocationCoordinate2D]
+    ) {
+        cg.saveGState()
+        cg.clip(to: mapRect)
 
-            let title = info.roadName.isEmpty ? "Navegando..." : info.roadName
-            let subtitle = "\(info.crossDestDis) m — \(info.speedKmh) km/h"
-            let titleAttrs: [NSAttributedString.Key: Any] = [
-                .font: UIFont.boldSystemFont(ofSize: 20),
+        // Posição do "eu" na tela: centro horizontal da área de mapa, 65% pra baixo —
+        // mais estrada visível À FRENTE do que atrás.
+        let origin = CGPoint(x: mapRect.midX, y: mapRect.minY + mapRect.height * 0.65)
+        let scale = mapRect.height / visibleSpanMeters // pontos por metro
+
+        // metros por grau (equiretangular local, longitude corrigida pelo cosseno da latitude)
+        let metersPerDegLat: CGFloat = 111_132
+        let metersPerDegLon: CGFloat = 111_320 * CGFloat(cos(center.latitude * .pi / 180))
+        let h = CGFloat(heading * .pi / 180)
+        let sinH = sin(h)
+        let cosH = cos(h)
+
+        /// leste/norte (m) relativos ao centro → ponto de tela (rotação course-up:
+        /// x' = E·cos(h) − N·sin(h); y' = −(N·cos(h) + E·sin(h)); +y de tela é pra baixo).
+        func project(_ coord: CLLocationCoordinate2D) -> CGPoint {
+            let east = CGFloat(coord.longitude - center.longitude) * metersPerDegLon
+            let north = CGFloat(coord.latitude - center.latitude) * metersPerDegLat
+            let x = east * cosH - north * sinH
+            let y = -(north * cosH + east * sinH)
+            return CGPoint(x: origin.x + x * scale, y: origin.y + y * scale)
+        }
+
+        if !routeCoords.isEmpty {
+            let stride = max(1, routeCoords.count / maxDrawnRoutePoints)
+            let path = CGMutablePath()
+            var first = true
+            var index = 0
+            while index < routeCoords.count {
+                let point = project(routeCoords[index])
+                if first {
+                    path.move(to: point)
+                    first = false
+                } else {
+                    path.addLine(to: point)
+                }
+                index += stride
+            }
+            // Garante o último ponto (o stride pode pular o destino).
+            if stride > 1, let last = routeCoords.last {
+                path.addLine(to: project(last))
+            }
+            cg.addPath(path)
+            cg.setStrokeColor(UIColor.systemBlue.cgColor)
+            cg.setLineWidth(10)
+            cg.setLineCap(.round)
+            cg.setLineJoin(.round)
+            cg.strokePath()
+
+            // Destino: bandeirinha simplificada (círculo) no fim da rota, se cair na janela.
+            let end = project(routeCoords[routeCoords.count - 1])
+            if mapRect.insetBy(dx: -20, dy: -20).contains(end) {
+                cg.setFillColor(UIColor.systemRed.cgColor)
+                cg.fillEllipse(in: CGRect(x: end.x - 7, y: end.y - 7, width: 14, height: 14))
+            }
+        }
+
+        // Marcador de posição: seta apontando "pra cima" (course-up — o mundo gira, a
+        // seta não), no estilo dos apps de navegação.
+        let arrow = CGMutablePath()
+        arrow.move(to: CGPoint(x: origin.x, y: origin.y - 14))
+        arrow.addLine(to: CGPoint(x: origin.x + 10, y: origin.y + 10))
+        arrow.addLine(to: CGPoint(x: origin.x, y: origin.y + 4))
+        arrow.addLine(to: CGPoint(x: origin.x - 10, y: origin.y + 10))
+        arrow.closeSubpath()
+        cg.addPath(arrow)
+        cg.setFillColor(UIColor.white.cgColor)
+        cg.fillPath()
+        cg.addPath(arrow)
+        cg.setStrokeColor(UIColor.systemBlue.cgColor)
+        cg.setLineWidth(2)
+        cg.strokePath()
+
+        cg.restoreGState()
+    }
+
+    /// Sidebar com o MESMO conteúdo do `PanelView.sidebar` (manobra, distância, via,
+    /// restante/chegada, velocidade) — desenhada à mão porque aqui não tem SwiftUI.
+    private static func drawSidebar(size: CGSize, info: ECPNavigation.NaviInfo?) {
+        let margin: CGFloat = 14
+        let contentWidth = sidebarWidth - margin * 2
+
+        guard let info else {
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 18, weight: .semibold),
                 .foregroundColor: UIColor.white,
             ]
-            let subtitleAttrs: [NSAttributedString.Key: Any] = [
-                .font: UIFont.systemFont(ofSize: 16),
-                .foregroundColor: UIColor.white.withAlphaComponent(0.85),
-            ]
-            let margin: CGFloat = 12
-            (title as NSString).draw(at: CGPoint(x: margin, y: size.height - bandHeight + 6), withAttributes: titleAttrs)
-            (subtitle as NSString).draw(at: CGPoint(x: margin, y: size.height - bandHeight + 30), withAttributes: subtitleAttrs)
+            let text = "Aguardando GPS…" as NSString
+            let textSize = text.size(withAttributes: attrs)
+            text.draw(
+                at: CGPoint(x: (sidebarWidth - textSize.width) / 2, y: size.height / 2 - textSize.height / 2),
+                withAttributes: attrs
+            )
+            return
         }
+
+        // Manobra (SF Symbol rasterizado — CPU, sem view). Mapeamento de crossCode idêntico
+        // ao `PanelView.maneuverSymbol` — manter os dois em sincronia.
+        if let symbol = UIImage(
+            systemName: maneuverSymbolName(crossCode: info.crossCode),
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 64, weight: .bold)
+        )?.withTintColor(.white, renderingMode: .alwaysOriginal) {
+            let symbolSize = symbol.size
+            symbol.draw(in: CGRect(
+                x: (sidebarWidth - symbolSize.width) / 2,
+                y: 18,
+                width: symbolSize.width,
+                height: symbolSize.height
+            ))
+        }
+
+        // Distância até a manobra — verde, grande, centralizada.
+        let distanceAttrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.systemFont(ofSize: 44, weight: .heavy),
+            .foregroundColor: UIColor.systemGreen,
+        ]
+        let distance = formatDistance(info.crossDestDis) as NSString
+        let distanceSize = distance.size(withAttributes: distanceAttrs)
+        distance.draw(at: CGPoint(x: (sidebarWidth - distanceSize.width) / 2, y: 100), withAttributes: distanceAttrs)
+
+        // Nome da via (quebra em até ~3 linhas dentro do rect).
+        let roadAttrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.systemFont(ofSize: 20, weight: .semibold),
+            .foregroundColor: UIColor.white,
+        ]
+        let road = (info.roadName.isEmpty ? "Navegando…" : info.roadName) as NSString
+        road.draw(in: CGRect(x: margin, y: 160, width: contentWidth, height: 84), withAttributes: roadAttrs)
+
+        // Bloco inferior: restante | chegada, e velocidade centralizada embaixo.
+        let valueAttrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.systemFont(ofSize: 22, weight: .bold),
+            .foregroundColor: UIColor.white,
+        ]
+        let labelAttrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.systemFont(ofSize: 13, weight: .medium),
+            .foregroundColor: UIColor.gray,
+        ]
+        let statsY = size.height - 120
+        (formatDistance(info.remainDis) as NSString)
+            .draw(at: CGPoint(x: margin, y: statsY), withAttributes: valueAttrs)
+        ("restante" as NSString)
+            .draw(at: CGPoint(x: margin, y: statsY + 26), withAttributes: labelAttrs)
+        let eta = formatETA(seconds: info.remainTimeSeconds) as NSString
+        let etaSize = eta.size(withAttributes: valueAttrs)
+        eta.draw(at: CGPoint(x: sidebarWidth - margin - etaSize.width, y: statsY), withAttributes: valueAttrs)
+        let etaLabel = "chegada" as NSString
+        let etaLabelSize = etaLabel.size(withAttributes: labelAttrs)
+        etaLabel.draw(
+            at: CGPoint(x: sidebarWidth - margin - etaLabelSize.width, y: statsY + 26),
+            withAttributes: labelAttrs
+        )
+
+        let speedAttrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.systemFont(ofSize: 40, weight: .heavy),
+            .foregroundColor: UIColor.white,
+        ]
+        let unitAttrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.systemFont(ofSize: 16, weight: .semibold),
+            .foregroundColor: UIColor.gray,
+        ]
+        let speed = "\(info.speedKmh)" as NSString
+        let unit = " km/h" as NSString
+        let speedSize = speed.size(withAttributes: speedAttrs)
+        let unitSize = unit.size(withAttributes: unitAttrs)
+        let totalWidth = speedSize.width + unitSize.width
+        let speedX = (sidebarWidth - totalWidth) / 2
+        let speedY = size.height - 58
+        speed.draw(at: CGPoint(x: speedX, y: speedY), withAttributes: speedAttrs)
+        unit.draw(
+            at: CGPoint(x: speedX + speedSize.width, y: speedY + speedSize.height - unitSize.height - 6),
+            withAttributes: unitAttrs
+        )
+    }
+
+    // MARK: - Formatação (mesmas regras do PanelView — manter em sincronia)
+
+    private static func maneuverSymbolName(crossCode: Int) -> String {
+        switch crossCode {
+        case 1: return "arrow.turn.up.left"
+        case 2: return "arrow.turn.up.right"
+        case 3: return "arrow.uturn.left"
+        case 4: return "arrow.triangle.2.circlepath"
+        case 5: return "arrow.up.right"
+        case 6: return "arrow.up.left"
+        case 7: return "flag.checkered"
+        default: return "arrow.up"
+        }
+    }
+
+    private static func formatDistance(_ meters: Int) -> String {
+        if meters >= 1000 {
+            return String(format: "%.1f km", Double(meters) / 1000)
+        }
+        return "\(meters) m"
+    }
+
+    private static func formatETA(seconds: Int) -> String {
+        let minutes = max(0, seconds) / 60
+        if minutes >= 60 {
+            return "\(minutes / 60)h\(String(format: "%02d", minutes % 60))"
+        }
+        return "\(minutes) min"
     }
 }

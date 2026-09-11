@@ -190,6 +190,30 @@ public final class MirrorStreamListener {
     /// Ver o guard dedicado em `handleCmdBaseHead` pro porquê de não responder a ele.
     private var pxcUnsupportedEchoCount = 0
 
+    // Amostragem do canal de dados (10920) — descoberta do 21º teste: ~18 pedidos/s ×
+    // 2 linhas cada (RX cmdType=114 + TX do frame com hex preview) enchiam o ring buffer
+    // de 4000 entradas do FrameLogger em ~80s. Resultado: o log exportado só cobria os
+    // ÚLTIMOS ~80s da sessão, e as evidências dos eventos que interessavam (bloqueio de
+    // tela → QR code; a única queda não recuperada) foram evictadas antes do export.
+    // Amostra 1ª + a cada 200 (~1 linha a cada ~11s por tipo); TRANSIÇÕES (frame↔sem
+    // frame) sempre logadas — são elas que marcam o instante em que o pipeline parou.
+    private static let dataChannelLogSampleEvery = 200
+    private var dataChannelRequestCount = 0
+    private var dataChannelFrameTxCount = 0
+    private var dataChannelNoFrameTxCount = 0
+    /// Respostas vazias CONSECUTIVAS. Transição frame↔vazio simples NÃO serve de evento de
+    /// log (apontado na revisão independente): em modo sintético o pipeline alimenta 1
+    /// frame/s mas o painel puxa ~18/s — a fila alterna frame↔vazio a cada segundo por
+    /// DESIGN, e logar cada alternância seria ~2 linhas/s (o problema que viemos resolver).
+    /// O evento que interessa é STARVATION: `dataChannelStarvationStreak` (~5s de vazio
+    /// contínuo, casando com a janela do `isActivelyDeliveringVideo`) — isso sim marca o
+    /// instante em que a captura parou de verdade (ex.: bloqueio de tela sem fallback).
+    private var dataChannelEmptyStreak = 0
+    private static let dataChannelStarvationStreak = 90 // ≈5s a ~18 pulls/s
+    /// `true` = starvation já logada pra streak atual (loga 1× por episódio; a
+    /// recuperação — próximo frame servido — também é logada 1×).
+    private var dataChannelStarvationLogged = false
+
     // HISTÓRICO do heartbeat Pxc (reenvio do ack hello a cada 5s por conexão):
     // - Entrada (17): adicionado como experimento.
     // - Entrada (20): REVERTIDO — o painel respondia a cada ack não solicitado com um
@@ -314,6 +338,11 @@ public final class MirrorStreamListener {
         connectionPorts.removeAll()
         recvBuffers.removeAll()
         pxcUnsupportedEchoCount = 0
+        dataChannelRequestCount = 0
+        dataChannelFrameTxCount = 0
+        dataChannelNoFrameTxCount = 0
+        dataChannelEmptyStreak = 0
+        dataChannelStarvationLogged = false
         for (_, timer) in pxcHeartbeatTimers { timer.cancel() }
         pxcHeartbeatTimers.removeAll()
         pxcHeartbeatPayloads.removeAll()
@@ -544,12 +573,14 @@ public final class MirrorStreamListener {
         return preview + suffix
     }
 
-    private func send(_ data: Data, on connection: NWConnection, channel: Channel, note: String) {
+    /// `logSuccess: false` = TX de alto volume (frames da 10920) cujo sucesso é logado
+    /// AMOSTRADO pelo chamador — erro é SEMPRE logado aqui, independente do parâmetro.
+    private func send(_ data: Data, on connection: NWConnection, channel: Channel, note: String, logSuccess: Bool = true) {
         connection.send(content: data, completion: .contentProcessed { error in
             Task { @MainActor in
                 if let error {
                     FrameLogger.shared.logEvent("MirrorStream[\(channel.label):\(channel.port)]: erro ao mandar (\(note)) — \(error.localizedDescription)")
-                } else {
+                } else if logSuccess {
                     FrameLogger.shared.logEvent("MirrorStream[\(channel.label):\(channel.port)]: TX \(note) — \(data.count)B: \(Self.describePayload(data))")
                 }
             }
@@ -649,6 +680,16 @@ public final class MirrorStreamListener {
     // MARK: - Portas 10920/10921 (data/ctrl) — ReqBase
 
     private func logAndHandleReqBase(_ header: ReqBase, body: Data, on connection: NWConnection, channel: Channel) {
+        // Pedido de frame (114) na 10920 chega ~18×/s — log amostrado (ver comentário de
+        // `dataChannelLogSampleEvery`); tudo que NÃO for 114 na 10920 é anômalo e loga sempre.
+        if channel.port == 10920, header.cmdType == 114 {
+            dataChannelRequestCount += 1
+            if dataChannelRequestCount == 1 || dataChannelRequestCount % Self.dataChannelLogSampleEvery == 0 {
+                FrameLogger.shared.logEvent("MirrorStream[\(channel.label):\(channel.port)] RX REQ_RV_DATA_NEXT — pedido nº \(dataChannelRequestCount) (log amostrado 1/\(Self.dataChannelLogSampleEvery))")
+            }
+            handleReqBase(header, body: body, on: connection, channel: channel)
+            return
+        }
         let bodyDesc = body.isEmpty ? "" : ": \(Self.describePayload(body))"
         FrameLogger.shared.logEvent("MirrorStream[\(channel.label):\(channel.port)] RX ReqBase cmdType=\(header.cmdType) cmdLength=\(header.cmdLength) cmdToken=\(header.cmdToken)\(bodyDesc)")
         handleReqBase(header, body: body, on: connection, channel: channel)
@@ -753,7 +794,18 @@ public final class MirrorStreamListener {
         }
         // Vídeo H264 real (seção 7.6, MirrorVideoPipeline): se já tiver um frame codificado
         // na fila, manda ele; senão cai no fallback de sempre ("sem frame pronto").
+        // TX amostrado + episódios de STARVATION logados 1× cada (ver
+        // `dataChannelEmptyStreak` — alternância frame↔vazio a cada pull é normal e NÃO é
+        // logada).
         if let frame = MirrorVideoPipeline.shared.nextFrame() {
+            dataChannelFrameTxCount += 1
+            if dataChannelStarvationLogged {
+                dataChannelStarvationLogged = false
+                FrameLogger.shared.logEvent("MirrorStream[\(channel.label):\(channel.port)]: RECUPEROU — voltou a servir frames após streak de \(dataChannelEmptyStreak) respostas vazias (frame \(frame.data.count)B keyframe=\(frame.isKeyframe))")
+            } else if dataChannelFrameTxCount == 1 || dataChannelFrameTxCount % Self.dataChannelLogSampleEvery == 0 {
+                FrameLogger.shared.logEvent("MirrorStream[\(channel.label):\(channel.port)]: TX frame real nº \(dataChannelFrameTxCount) — \(frame.data.count)B keyframe=\(frame.isKeyframe) (log amostrado 1/\(Self.dataChannelLogSampleEvery))")
+            }
+            dataChannelEmptyStreak = 0
             let size = UInt32(frame.data.count)
             var sizeBytes = [UInt8]()
             sizeBytes.append(UInt8(size & 0xFF))
@@ -761,9 +813,17 @@ public final class MirrorStreamListener {
             sizeBytes.append(UInt8((size >> 16) & 0xFF))
             sizeBytes.append(UInt8((size >> 24) & 0xFF))
             let message = Data(sizeBytes) + frame.data
-            send(message, on: connection, channel: channel, note: "REQ_RV_DATA_NEXT — frame real \(frame.data.count)B (keyframe=\(frame.isKeyframe))")
+            send(message, on: connection, channel: channel, note: "REQ_RV_DATA_NEXT — frame real \(frame.data.count)B (keyframe=\(frame.isKeyframe))", logSuccess: false)
             return
         }
-        send(Self.dataChannelNoFrameReply, on: connection, channel: channel, note: "REQ_RV_DATA_NEXT — sem frame disponível ainda")
+        dataChannelNoFrameTxCount += 1
+        dataChannelEmptyStreak += 1
+        if dataChannelEmptyStreak == Self.dataChannelStarvationStreak, !dataChannelStarvationLogged {
+            dataChannelStarvationLogged = true
+            FrameLogger.shared.logEvent("MirrorStream[\(channel.label):\(channel.port)]: STARVATION — \(Self.dataChannelStarvationStreak) respostas vazias consecutivas (~5s) após \(dataChannelFrameTxCount) frames servidos — a captura parou de produzir (ex.: app em background sem fallback, encoder morto)")
+        } else if dataChannelNoFrameTxCount == 1 || dataChannelNoFrameTxCount % Self.dataChannelLogSampleEvery == 0 {
+            FrameLogger.shared.logEvent("MirrorStream[\(channel.label):\(channel.port)]: TX sem frame nº \(dataChannelNoFrameTxCount) (log amostrado 1/\(Self.dataChannelLogSampleEvery))")
+        }
+        send(Self.dataChannelNoFrameReply, on: connection, channel: channel, note: "REQ_RV_DATA_NEXT — sem frame disponível ainda", logSuccess: false)
     }
 }

@@ -152,6 +152,10 @@ final class MirrorVideoPipeline {
     /// — só pra logar sem spam (loga a cada N pulos). Resetado a cada `start()`.
     private var backpressureSkipCount = 0
 
+    /// Contador de estouros da fila (ver `enqueue(_:)`) — só pra amostrar o log (entrada
+    /// 22). Resetado a cada `start()`.
+    private var queueOverflowCount = 0
+
     /// 2026-09-10, análise do 15º teste de campo: no ciclo 2 (dos 3 do log), o app foi pra
     /// background por ~4.6s com a captura ativa — a entrega de frames parou exatamente nesse
     /// momento e NUNCA voltou, mesmo depois do app voltar pro foreground 4.6s depois (o
@@ -264,6 +268,8 @@ final class MirrorVideoPipeline {
         lastFrameDeliveredAt = nil
         frameCounter = 0
         backpressureSkipCount = 0
+        queueOverflowCount = 0
+        encodeCallbackErrorCount = 0
         captureConfirmedStarted = false
         isRunning = true
         recorder.isMicrophoneEnabled = false
@@ -398,24 +404,29 @@ final class MirrorVideoPipeline {
         FrameLogger.shared.logEvent("MirrorVideoPipeline: saindo do modo sintético (mapa)")
     }
 
-    /// Alimenta um frame sintético (snapshot de `MKMapSnapshotter` + overlay de texto já
-    /// composto, ver `MapFrameSource.composeFrame`) no MESMO `VTCompressionSession` que o
-    /// ReplayKit usa — o resultado passa pelo mesmo callback/`enqueue()`/`pendingFrames`
-    /// de sempre, então a porta 10920 não precisa saber a origem do frame. Só aceita
-    /// quando `usingSyntheticSource` está ligado (`enterSyntheticMode()`); chamadas fora
-    /// disso são ignoradas.
+    /// Alimenta um frame sintético (desenhado 100% em CPU pelo `MapFrameSource`, Fase 2
+    /// Degrau A) no MESMO `VTCompressionSession` que o ReplayKit usa — o resultado passa
+    /// pelo mesmo callback/`enqueue()`/`pendingFrames` de sempre, então a porta 10920 não
+    /// precisa saber a origem do frame. Só aceita quando `usingSyntheticSource` está
+    /// ligado (`enterSyntheticMode()`); chamadas fora disso são ignoradas.
     ///
-    /// Cadência esperada bem mais lenta que o ReplayKit (~1fps, ver
-    /// `MapFrameSource.snapshotInterval` — snapshots de mapa não são baratos e não
-    /// precisam ser, já que o conteúdo muda devagar). Cada chamada força um keyframe: mais
-    /// simples e robusto do que tentar codificar inter-frames entre dois snapshots de mapa
-    /// (que mudam bem mais entre si — câmera se moveu, texto mudou — do que dois frames
-    /// consecutivos de vídeo real a 20fps).
+    /// FASE 2 / CPU-ONLY (entrada 22): a versão anterior usava `ciContext.render` pra
+    /// copiar a imagem no `CVPixelBuffer` — mas o `ciContext` é Metal (GPU), restrito em
+    /// background, exatamente o problema que matou o `MKMapSnapshotter` no 20º teste. O
+    /// caminho sintético agora escreve no buffer via `CGContext` direto sobre a memória
+    /// (CPU puro). O ÚNICO elo com risco de background que resta é o próprio
+    /// VTCompressionSession (encoder de hardware) — é o spike da Fase 2: se o encode
+    /// falhar bloqueado, os logs de status abaixo + `handleEncodeCallbackFailure` dizem
+    /// exatamente onde e com que código (aí o plano B é encoder de software).
+    ///
+    /// Cadência ~1fps (ver `MapFrameSource.frameInterval`). Cada chamada força um
+    /// keyframe: mais simples e robusto do que inter-frames entre dois mapas que mudam
+    /// muito entre si.
     func feedSyntheticFrame(_ image: UIImage) {
         guard isRunning, usingSyntheticSource, let session = compressionSession,
               let pool = pixelBufferPool else { return }
-        guard let ciImage = CIImage(image: image) else {
-            FrameLogger.shared.logEvent("MirrorVideoPipeline: feedSyntheticFrame — falha ao converter UIImage em CIImage, frame descartado")
+        guard let cgImage = image.cgImage else {
+            FrameLogger.shared.logEvent("MirrorVideoPipeline: feedSyntheticFrame — UIImage sem CGImage, frame descartado")
             return
         }
 
@@ -423,16 +434,30 @@ final class MirrorVideoPipeline {
         _ = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &outputBuffer)
         guard let bufferToEncode = outputBuffer else { return }
 
-        var renderImage = ciImage
-        let sourceWidth = ciImage.extent.width
-        let sourceHeight = ciImage.extent.height
-        if sourceWidth > 0, sourceHeight > 0,
-           Int(sourceWidth) != targetWidth || Int(sourceHeight) != targetHeight {
-            let scaleX = CGFloat(targetWidth) / sourceWidth
-            let scaleY = CGFloat(targetHeight) / sourceHeight
-            renderImage = ciImage.transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY))
+        // Cópia CPU-only pro pixel buffer BGRA (pool criado com kCVPixelFormatType_32BGRA
+        // = premultipliedFirst + byteOrder32Little no vocabulário do CGContext). O draw
+        // estica pro tamanho alvo se precisar (o MapFrameSource já desenha no tamanho
+        // certo, então normalmente é 1:1).
+        CVPixelBufferLockBaseAddress(bufferToEncode, [])
+        guard let base = CVPixelBufferGetBaseAddress(bufferToEncode) else {
+            CVPixelBufferUnlockBaseAddress(bufferToEncode, [])
+            return
         }
-        ciContext.render(renderImage, to: bufferToEncode)
+        guard let cgContext = CGContext(
+            data: base,
+            width: targetWidth,
+            height: targetHeight,
+            bitsPerComponent: 8,
+            bytesPerRow: CVPixelBufferGetBytesPerRow(bufferToEncode),
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        ) else {
+            CVPixelBufferUnlockBaseAddress(bufferToEncode, [])
+            FrameLogger.shared.logEvent("MirrorVideoPipeline: feedSyntheticFrame — falha ao criar CGContext sobre o pixel buffer, frame descartado")
+            return
+        }
+        cgContext.draw(cgImage, in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
+        CVPixelBufferUnlockBaseAddress(bufferToEncode, [])
 
         // Timestamps sintéticos: continua a linha do tempo de onde `lastAcceptedPresentationTime`
         // parou, avançando 1s "virtual" por frame sintético — não precisa bater com o relógio
@@ -449,7 +474,7 @@ final class MirrorVideoPipeline {
         frameCounter += 1
         var flags = VTEncodeInfoFlags()
         let frameProperties = [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary
-        _ = VTCompressionSessionEncodeFrame(
+        let status = VTCompressionSessionEncodeFrame(
             session,
             imageBuffer: bufferToEncode,
             presentationTimeStamp: presentationTime,
@@ -458,6 +483,12 @@ final class MirrorVideoPipeline {
             sourceFrameRefcon: nil,
             infoFlagsOut: &flags
         )
+        // Spike da Fase 2: encoder de hardware recusando em background apareceria AQUI
+        // (ex.: kVTInvalidSessionErr = -12903) ou no callback. Log em toda ocorrência —
+        // cadência máxima 1/s no modo sintético, não inunda o ring buffer.
+        if status != noErr {
+            FrameLogger.shared.logEvent("MirrorVideoPipeline: VTCompressionSessionEncodeFrame (sintético) falhou — status=\(status). Se em background: possível restrição do encoder de hardware (spike Fase 2, ver plano)")
+        }
     }
 
     /// Chamado pelo handler de `REQ_RV_DATA_NEXT` (cmdType=114, porta 10920) — devolve e
@@ -667,6 +698,18 @@ final class MirrorVideoPipeline {
 
     // MARK: - Recebendo o resultado codificado (chamado pelo callback C no fim do arquivo)
 
+    /// Spike da Fase 2 (entrada 22): o callback do VTCompressionSession descartava erros em
+    /// silêncio (`guard status == noErr ... else { return }` sem log) — se o encoder de
+    /// hardware for restrito em background, é AQUI que a evidência apareceria e se perdia.
+    /// Amostrado 1º + a cada 10 (o ReplayKit a ~20fps poderia gerar rajadas).
+    private var encodeCallbackErrorCount = 0
+    fileprivate func handleEncodeCallbackFailure(_ status: OSStatus) {
+        encodeCallbackErrorCount += 1
+        if encodeCallbackErrorCount == 1 || encodeCallbackErrorCount % 10 == 0 {
+            FrameLogger.shared.logEvent("MirrorVideoPipeline: callback de encode falhou — status=\(status), ocorrência nº \(encodeCallbackErrorCount) (log amostrado 1/10). Se em background: possível restrição do encoder de hardware (spike Fase 2)")
+        }
+    }
+
     fileprivate func handleEncodedSample(_ sampleBuffer: CMSampleBuffer) {
         guard let dataBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
 
@@ -715,7 +758,14 @@ final class MirrorVideoPipeline {
         pendingFrames.removeAll()
         hasDeliverableKeyframe = false
         forceKeyframeOnNextEncode = true
-        FrameLogger.shared.logEvent("MirrorVideoPipeline: fila de frames estourou (painel puxando mais devagar que o encode) — descartando tudo e forçando keyframe novo")
+        // Amostrado (entrada 22): no 21º teste esse log apareceu em rajada (11:09:24-40)
+        // e contribuiu pra encher o ring buffer — o fenômeno é crônico por natureza
+        // (painel puxa mais devagar que o encode), então contar + amostrar preserva a
+        // informação sem o spam.
+        queueOverflowCount += 1
+        if queueOverflowCount == 1 || queueOverflowCount % 10 == 0 {
+            FrameLogger.shared.logEvent("MirrorVideoPipeline: fila de frames estourou (painel puxando mais devagar que o encode) — descartando tudo e forçando keyframe novo (ocorrência nº \(queueOverflowCount), log amostrado 1/10)")
+        }
     }
 
     // MARK: - Conversão AVCC → Annex-B / extração SPS+PPS
@@ -797,8 +847,16 @@ private func mirrorVideoCompressionOutputCallback(
     infoFlags: VTEncodeInfoFlags,
     sampleBuffer: CMSampleBuffer?
 ) {
-    guard status == noErr, let sampleBuffer, let refcon = outputCallbackRefCon else { return }
+    guard let refcon = outputCallbackRefCon else { return }
     let pipeline = Unmanaged<MirrorVideoPipeline>.fromOpaque(refcon).takeUnretainedValue()
+    guard status == noErr, let sampleBuffer else {
+        // Entrada 22 (spike Fase 2): erro de encode não é mais descartado mudo — ver
+        // `handleEncodeCallbackFailure`.
+        Task { @MainActor in
+            pipeline.handleEncodeCallbackFailure(status)
+        }
+        return
+    }
     // Callback do VideoToolbox roda numa queue interna dele, não MainActor — CMSampleBuffer é
     // CF-implicit-bridged (memória gerenciada automaticamente pelo Swift), seguro de capturar
     // no Task e atravessar o salto de actor.
