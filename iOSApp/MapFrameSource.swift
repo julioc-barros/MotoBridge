@@ -53,7 +53,13 @@ final class MapFrameSource {
 
     /// Último rumo confiável — quando o GPS reporta course -1 (parado num sinal), mantém
     /// o rumo anterior em vez de pular pro norte (mesma decisão do `PanelView`).
+    /// Entrada (25): rumo agora é SUAVIZADO (ver `smoothedHeading`) — no 23º teste a rota
+    /// aparecia "mudando de forma estranha": a 1fps, cada leitura ruidosa do GPS girava o
+    /// mapa course-up inteiro de uma vez, em saltos.
     private var lastHeading: CLLocationDirection = 0
+    /// Primeira leitura confiável entra DIRETO (sem suavizar a partir do 0/norte inicial —
+    /// senão o primeiro frame apareceria girado errado convergindo aos poucos).
+    private var hasHeadingFix = false
 
     // Instrumentação (herdada da entrada (19), adaptada): motivo de skip logado só quando
     // MUDA; contagem de frames entregues (1º + a cada 10); duração do render CPU logada
@@ -84,6 +90,10 @@ final class MapFrameSource {
             return
         }
         isRunning = true
+        // Rumo da sessão anterior pode estar muito defasado (o usuário rodou em foreground
+        // e mudou de direção) — re-semeia com a primeira leitura fresca em vez de girar
+        // aos poucos do rumo velho até o atual (apontado na revisão independente).
+        hasHeadingFix = false
         FrameLogger.shared.logEvent("MapFrameSource: iniciando frames sintéticos CPU-only (Fase 2 Degrau A — sem MKMapSnapshotter/GPU)")
         scheduleNext()
     }
@@ -132,7 +142,12 @@ final class MapFrameSource {
         lastSkipReason = nil
 
         if let heading = navigation.currentHeading, heading >= 0 {
-            lastHeading = heading
+            if hasHeadingFix {
+                lastHeading = Self.smoothedHeading(from: lastHeading, to: heading)
+            } else {
+                lastHeading = heading
+                hasHeadingFix = true
+            }
         }
 
         // Cache da rota por identidade (ver comentário de `cachedRoute`).
@@ -164,6 +179,25 @@ final class MapFrameSource {
             let ms = Int(Date().timeIntervalSince(started) * 1000)
             FrameLogger.shared.logEvent("MapFrameSource: frame sintético nº \(framesFed) entregue (render CPU em \(ms)ms)")
         }
+    }
+
+    /// Fator da suavização exponencial do rumo (por frame, a 1fps). 0.45 ⇒ uma curva real
+    /// de 90° converge em ~4 frames (90→49→27→15→8) e o ruído de GPS de ±15° vira ±7° —
+    /// o mapa gira macio em vez de sacudir a cada leitura.
+    private static let headingSmoothingFactor: CLLocationDirection = 0.45
+
+    /// Interpola do rumo atual pro alvo pelo CAMINHO ANGULAR MAIS CURTO (wrap em ±180°:
+    /// 350°→10° gira +20°, não −340°). Resultado normalizado pra [0, 360).
+    private static func smoothedHeading(
+        from current: CLLocationDirection,
+        to target: CLLocationDirection
+    ) -> CLLocationDirection {
+        var delta = (target - current).truncatingRemainder(dividingBy: 360)
+        if delta > 180 { delta -= 360 }
+        if delta < -180 { delta += 360 }
+        var result = (current + delta * headingSmoothingFactor).truncatingRemainder(dividingBy: 360)
+        if result < 0 { result += 360 }
+        return result
     }
 
     // MARK: - Desenho (Core Graphics puro, sem Metal)

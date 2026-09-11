@@ -178,10 +178,13 @@ final class MirrorVideoPipeline {
     /// como antes), consumido/re-agendado no `completionHandler` de `start()` em caso de
     /// erro, zerado quando o start confirma OK.
     private var foregroundRestartRetriesRemaining = 0
-    private static let foregroundRestartMaxRetries = 3
-    private static let foregroundRestartRetryDelayNs: UInt64 = 1_000_000_000 // 1s
+    private static let foregroundRestartMaxRetries = 5
+    /// Entrada 24 (23º teste): token por tentativa de retry — o retry agora é encadeado no
+    /// completion do `stopCapture` pré-retry (com fallback de 5s se o completion nunca vier),
+    /// e o token garante que só UM dos dois caminhos dispara o `start()`.
+    private var retryStartToken = 0
     /// Token de geração pros restarts AGENDADOS (o de 500ms do `handleForeground()` e os
-    /// retries de 1s acima): TODO `stop()` — mesmo redundante — incrementa isto, e o Task
+    /// retries encadeados acima): TODO `stop()` — mesmo redundante — incrementa isto, e o Task
     /// agendado compara o valor capturado antes de chamar `start()`. Sem isso (apontado na
     /// revisão independente), um restart agendado antes de um `stop()` (ex.: usuário
     /// desconectou durante a janela de sleep) ressuscitava a captura ReplayKit sem sessão
@@ -297,17 +300,25 @@ final class MirrorVideoPipeline {
                     // Retry só no fluxo de reinício pós-background (ver
                     // `foregroundRestartRetriesRemaining`): a falha típica é o estado de
                     // gravação do OS preso ("iniciar uma gravação durante um estado de
-                    // gravação"). ENTRADA 23 (22º teste): esperar 1s NÃO bastou — as 3
-                    // tentativas falharam iguais (o stopCapture do stop() nunca completou
-                    // limpo após o lock; 10s depois o OS ainda respondia contraditório —
-                    // "não estava em estado de gravação" pro stop, "durante um estado de
-                    // gravação" pro start). Antes de cada retry, manda um stopCapture
-                    // best-effort pra destravar o estado no OS — erro aqui é esperado e
-                    // inofensivo quando o OS já não gravava de verdade.
+                    // gravação"). ENTRADA 24 (23º teste): retries em timer fixo de 1s
+                    // FALHARAM em campo — o daemon do ReplayKit ficou travado ~10s após o
+                    // lock; as 3 tentativas queimaram em 3s e os completions dos stopCapture
+                    // pré-retry chegaram todos em rajada 7s DEPOIS, tarde demais. Fix:
+                    // encadear o retry no COMPLETION do stopCapture (dispara quando o OS
+                    // destravar, seja lá quando for) + fallback de 5s caso o completion
+                    // nunca venha. `retryStartToken` garante que só UM dos dois caminhos
+                    // chama start() — quem consome o token primeiro ganha.
                     if self.foregroundRestartRetriesRemaining > 0 {
                         self.foregroundRestartRetriesRemaining -= 1
                         let attempt = Self.foregroundRestartMaxRetries - self.foregroundRestartRetriesRemaining
-                        FrameLogger.shared.logEvent("MirrorVideoPipeline: re-tentando startCapture em 1s (tentativa \(attempt)/\(Self.foregroundRestartMaxRetries) do reinício pós-background)")
+                        FrameLogger.shared.logEvent("MirrorVideoPipeline: re-tentando startCapture após o stopCapture destravar (tentativa \(attempt)/\(Self.foregroundRestartMaxRetries) do reinício pós-background)")
+                        let width = self.targetWidth
+                        let height = self.targetHeight
+                        let fps = self.targetFPS
+                        let bitRate = self.lastRequestedBitRate
+                        let generation = self.restartGeneration
+                        self.retryStartToken &+= 1
+                        let token = self.retryStartToken
                         self.recorder.stopCapture { stopError in
                             Task { @MainActor in
                                 if let stopError {
@@ -315,16 +326,25 @@ final class MirrorVideoPipeline {
                                 } else {
                                     FrameLogger.shared.logEvent("MirrorVideoPipeline: stopCapture pré-retry OK — estado de gravação preso no OS foi destravado")
                                 }
+                                guard self.retryStartToken == token,
+                                      self.restartGeneration == generation else { return }
+                                self.retryStartToken &+= 1 // consome: o fallback não dispara mais
+                                // Respiro curto entre o destravamento e o novo start — o OS
+                                // acabou de processar o stop, 500ms evita colar os dois.
+                                try? await Task.sleep(nanoseconds: 500_000_000)
+                                guard self.restartGeneration == generation else { return }
+                                self.start(width: width, height: height, bitRate: bitRate, fps: fps)
                             }
                         }
-                        let width = self.targetWidth
-                        let height = self.targetHeight
-                        let fps = self.targetFPS
-                        let bitRate = self.lastRequestedBitRate
-                        let generation = self.restartGeneration
+                        // Fallback: se o completion do stopCapture não vier em 5s, tenta
+                        // o start mesmo assim (pior caso: falha de novo e re-entra aqui,
+                        // agora com o daemon 5s mais perto de destravar).
                         Task { @MainActor in
-                            try? await Task.sleep(nanoseconds: Self.foregroundRestartRetryDelayNs)
-                            guard self.restartGeneration == generation else { return } // stop() no meio-tempo
+                            try? await Task.sleep(nanoseconds: 5_000_000_000)
+                            guard self.retryStartToken == token,
+                                  self.restartGeneration == generation else { return }
+                            self.retryStartToken &+= 1 // consome: o completion não dispara mais
+                            FrameLogger.shared.logEvent("MirrorVideoPipeline: stopCapture pré-retry sem resposta em 5s — tentando startCapture assim mesmo")
                             self.start(width: width, height: height, bitRate: bitRate, fps: fps)
                         }
                     }
