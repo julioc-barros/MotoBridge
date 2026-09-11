@@ -213,10 +213,17 @@ final class MapSnapshotCache {
             UITraitCollection(userInterfaceStyle: .dark),
             UITraitCollection(displayScale: 1),
         ])
-        let config = MKStandardMapConfiguration(elevationStyle: .flat)
-        config.pointOfInterestFilter = .excludingAll
-        config.showsTraffic = false
-        options.preferredConfiguration = config
+        // `Options.preferredConfiguration` só existe no iOS 17+ (pegadinha: no MKMapView
+        // é 16+ — o CI #30 quebrou nisso). No 16, o default já é o mapa standard; só
+        // filtramos os POIs (API de 13+).
+        if #available(iOS 17.0, *) {
+            let config = MKStandardMapConfiguration(elevationStyle: .flat)
+            config.pointOfInterestFilter = .excludingAll
+            config.showsTraffic = false
+            options.preferredConfiguration = config
+        } else {
+            options.pointOfInterestFilter = .excludingAll
+        }
 
         let snap = MKMapSnapshotter(options: options)
         snapshotter = snap
