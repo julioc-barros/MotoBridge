@@ -68,6 +68,21 @@ struct PanelView: View {
                 location: navigation.lastLocation,
                 showsTraffic: navigation.trafficRoutingEnabled
             )
+            // Relógio (entrada 28, "mais itens" do 26º teste) — atualiza a cada minuto;
+            // mesmo canto do relógio do modo bloqueado (MapFrameSource) pra consistência.
+            .overlay(alignment: .topTrailing) {
+                // .everyMinute alinha o tick à virada do minuto (com .periodic(from: .now)
+                // o relógio podia ficar até 59s atrasado dependendo de quando a view nasceu).
+                TimelineView(.everyMinute) { context in
+                    Text(context.date.formatted(date: .omitted, time: .shortened))
+                        .font(.system(size: 18, weight: .bold, design: .monospaced))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.black.opacity(0.6))
+                }
+                .padding(8)
+            }
         }
         .background(Color.black)
     }
@@ -96,6 +111,15 @@ struct PanelView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
 
                 Spacer()
+
+                // Trânsito (entrada 28): atraso medido na última checagem de 5 min —
+                // mesma regra do modo bloqueado: só desenha com atraso ≥1 min.
+                if navigation.trafficDelaySeconds >= 60 {
+                    Text("+\(Int((navigation.trafficDelaySeconds / 60).rounded())) min trânsito")
+                        .font(.system(size: 18, weight: .bold))
+                        .foregroundStyle(.orange)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                }
 
                 bottomStats(info: info)
             } else {

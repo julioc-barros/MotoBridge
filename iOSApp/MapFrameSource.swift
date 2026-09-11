@@ -200,7 +200,8 @@ final class MapFrameSource {
             heading: lastHeading,
             routeCoords: cachedCoords,
             tiles: mapTiles,
-            info: navigation.lastSentInfo
+            info: navigation.lastSentInfo,
+            trafficDelaySeconds: navigation.trafficDelaySeconds
         )
         MirrorVideoPipeline.shared.feedSyntheticFrame(image)
         framesFed += 1
@@ -435,7 +436,8 @@ final class MapFrameSource {
         heading: CLLocationDirection,
         routeCoords: [CLLocationCoordinate2D],
         tiles: [MapSnapshotCache.Tile],
-        info: ECPNavigation.NaviInfo?
+        info: ECPNavigation.NaviInfo?,
+        trafficDelaySeconds: TimeInterval
     ) -> UIImage {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1 // pixels puros — o pipeline espera exatamente width×height
@@ -451,7 +453,7 @@ final class MapFrameSource {
             cg.fill(mapRect)
 
             drawMap(cg, mapRect: mapRect, center: center, heading: heading, routeCoords: routeCoords, tiles: tiles)
-            drawSidebar(size: size, info: info)
+            drawSidebar(size: size, info: info, trafficDelaySeconds: trafficDelaySeconds)
 
             // Selo do modo (mesma função da versão antiga: deixar claro no painel que é o
             // fallback de celular bloqueado, não o mirror real travado).
@@ -462,8 +464,27 @@ final class MapFrameSource {
             ]
             (" modo mapa (celular bloqueado) " as NSString)
                 .draw(at: CGPoint(x: mapRect.minX + 8, y: 8), withAttributes: badgeAttrs)
+
+            // Relógio (entrada 28, pedido do 26º teste de "mais itens" no painel) —
+            // canto superior direito da área de mapa, mesmo estilo de selo.
+            let clockAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.monospacedDigitSystemFont(ofSize: 18, weight: .bold),
+                .foregroundColor: UIColor.white,
+                .backgroundColor: UIColor.black.withAlphaComponent(0.6),
+            ]
+            let clock = (" " + clockFormatter.string(from: Date()) + " ") as NSString
+            let clockSize = clock.size(withAttributes: clockAttrs)
+            clock.draw(at: CGPoint(x: mapRect.maxX - clockSize.width - 8, y: 8), withAttributes: clockAttrs)
         }
     }
+
+    /// `DateFormatter` é caro de criar — um só, reusado por frame (só é lido na thread
+    /// de render do MainActor, sem concorrência).
+    private static let clockFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f
+    }()
 
     /// Rota + posição em projeção equiretangular local (bom o bastante pra uma janela de
     /// ~500m: o erro de curvatura da Terra nessa escala é sub-pixel), rotacionada pra
@@ -585,7 +606,7 @@ final class MapFrameSource {
 
     /// Sidebar com o MESMO conteúdo do `PanelView.sidebar` (manobra, distância, via,
     /// restante/chegada, velocidade) — desenhada à mão porque aqui não tem SwiftUI.
-    private static func drawSidebar(size: CGSize, info: ECPNavigation.NaviInfo?) {
+    private static func drawSidebar(size: CGSize, info: ECPNavigation.NaviInfo?, trafficDelaySeconds: TimeInterval) {
         let margin: CGFloat = 14
         let contentWidth = sidebarWidth - margin * 2
 
@@ -645,6 +666,24 @@ final class MapFrameSource {
             .foregroundColor: UIColor.gray,
         ]
         let statsY = size.height - 120
+
+        // Trânsito (entrada 28): "+X min trânsito" em laranja acima do bloco de stats,
+        // só quando a última checagem mediu atraso ≥60s (senão é ruído — não desenha).
+        // Gate em SEGUNDOS pra casar exatamente com a regra do PanelView (>= 60).
+        if trafficDelaySeconds >= 60 {
+            let delayMinutes = Int((trafficDelaySeconds / 60).rounded())
+            let trafficAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 18, weight: .bold),
+                .foregroundColor: UIColor.systemOrange,
+            ]
+            let traffic = "+\(delayMinutes) min trânsito" as NSString
+            let trafficSize = traffic.size(withAttributes: trafficAttrs)
+            traffic.draw(
+                at: CGPoint(x: (sidebarWidth - trafficSize.width) / 2, y: statsY - 30),
+                withAttributes: trafficAttrs
+            )
+        }
+
         (formatDistance(info.remainDis) as NSString)
             .draw(at: CGPoint(x: margin, y: statsY), withAttributes: valueAttrs)
         ("restante" as NSString)

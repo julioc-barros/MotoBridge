@@ -54,6 +54,20 @@ final class MapSnapshotCache {
     private var routeCenters: [CLLocationCoordinate2D] = []
     /// Tiles prontos, chaveados pelo índice em `routeCenters`.
     private var tiles: [Int: Tile] = [:]
+    /// Entrada 28 (26º teste: "quando vai por um caminho bem diferente ele some as ruas
+    /// e volta a ficar só o caminho azul") — tiles "aposentados" da rota ANTERIOR.
+    /// Cenário: recálculo de rota em BACKGROUND (agora funciona — GPS destravado) chama
+    /// `routeDidChange`, que antes ZERAVA o cache; como em background nada baixa
+    /// (snapshotter pendura), o modo bloqueado perdia o mapa real na hora e caía pro
+    /// vetorial. Agora os tiles da rota velha são mantidos aqui e continuam sendo
+    /// candidatos no `bestTiles` — o usuário acabou de sair daquele corredor, então eles
+    /// ainda cobrem a vizinhança. Evicção: por distância (>3.2km da posição) no
+    /// `locationDidUpdate`, por superposição quando um tile novo baixa, e teto duro.
+    private var retiredTiles: [Tile] = []
+    /// 6 × ~2.56MB ≈ 15MB — cobre os últimos ~3.6km do corredor antigo sem arriscar o
+    /// teto de memória de background (o app já segura o pipeline de vídeo inteiro).
+    private static let maxRetiredTiles = 6
+    private static let retiredEvictionDistance: CLLocationDistance = tileSpanMeters * 2
     /// Índice do centro mais próximo da última posição conhecida.
     private var lastNearestIndex = 0
     /// Só baixa em foreground — em background o snapshotter pendura (20º teste).
@@ -85,26 +99,46 @@ final class MapSnapshotCache {
 
     // MARK: - API (chamada pelo NavigationManager, tudo MainActor)
 
-    /// Rota nova (ou `nil` ao encerrar navegação): replaneja os centros e zera o cache.
+    /// Rota nova (ou `nil` ao encerrar navegação): replaneja os centros e zera o cache
+    /// indexado — mas APOSENTA os tiles já baixados em vez de jogar fora (entrada 28,
+    /// ver `retiredTiles`): num recálculo em background eles são a única cobertura de
+    /// mapa real disponível até o próximo foreground.
     func routeDidChange(_ route: MKRoute?) {
         generation &+= 1
         snapshotter?.cancel()
         snapshotter = nil
         snapshotInFlightIndex = nil
+        if route != nil, !tiles.isEmpty {
+            // Mais recentes primeiro (eram os da janela ao redor da posição atual).
+            retiredTiles = Array((retiredTiles + tiles.values).suffix(Self.maxRetiredTiles))
+        }
         tiles.removeAll()
         failureCounts.removeAll()
         lastNearestIndex = 0
         guard let route else {
             routeCenters = []
+            retiredTiles = []
             return
         }
         routeCenters = Self.planCenters(along: route.polyline)
-        FrameLogger.shared.logEvent("MapSnapshotCache: rota nova — \(routeCenters.count) tiles planejados (\(Int(Self.tileSpanMeters))m cada, espaçados \(Int(Self.centersSpacingMeters))m)")
+        let retainedNote = retiredTiles.isEmpty ? "" : " — \(retiredTiles.count) tile(s) da rota anterior mantidos pro modo bloqueado"
+        FrameLogger.shared.logEvent("MapSnapshotCache: rota nova — \(routeCenters.count) tiles planejados (\(Int(Self.tileSpanMeters))m cada, espaçados \(Int(Self.centersSpacingMeters))m)\(retainedNote)")
         prefetchNextIfNeeded()
     }
 
-    /// Posição nova (só útil em foreground): desliza a janela e baixa o que faltar.
+    /// Posição nova: desliza a janela e baixa o que faltar (foreground); em qualquer
+    /// modo, descarta tiles aposentados que ficaram longe demais pra compor (>2× o
+    /// span — o `bestTiles` corta em 0.75× de qualquer jeito).
     func locationDidUpdate(_ coordinate: CLLocationCoordinate2D) {
+        if !retiredTiles.isEmpty {
+            let mLat = 111_132.0
+            let mLon = 111_320.0 * cos(coordinate.latitude * .pi / 180)
+            retiredTiles.removeAll { tile in
+                let east = (tile.center.longitude - coordinate.longitude) * mLon
+                let north = (tile.center.latitude - coordinate.latitude) * mLat
+                return (east * east + north * north).squareRoot() > Self.retiredEvictionDistance
+            }
+        }
         guard isForeground, !routeCenters.isEmpty else { return }
         lastNearestIndex = nearestCenterIndex(to: coordinate)
         evictOutsideWindowIfNeeded()
@@ -114,11 +148,14 @@ final class MapSnapshotCache {
     /// Melhores tiles pra compor a posição dada: até 2, do mais distante pro mais
     /// próximo (ordem de desenho — o mais próximo por cima cobre a emenda).
     func bestTiles(for coordinate: CLLocationCoordinate2D) -> [Tile] {
-        guard !tiles.isEmpty else { return [] }
+        // Tiles da rota atual + aposentados da anterior (entrada 28) — o filtro de
+        // distância escolhe naturalmente o que cobre a posição, venha de onde vier.
+        let pool = Array(tiles.values) + retiredTiles
+        guard !pool.isEmpty else { return [] }
         let mLat = 111_132.0
         let mLon = 111_320.0 * cos(coordinate.latitude * .pi / 180)
         let maxDistance = Self.tileSpanMeters * 0.75 // além disso o tile não cobre o viewport
-        let candidates = tiles.values
+        let candidates = pool
             .map { tile -> (Tile, Double) in
                 let east = (tile.center.longitude - coordinate.longitude) * mLon
                 let north = (tile.center.latitude - coordinate.latitude) * mLat
@@ -285,6 +322,18 @@ final class MapSnapshotCache {
             sizePoints: snapshot.image.size
         )
         tiles[index] = tile
+        // Tile novo cobre a área — aposentados sobrepostos (centro a <0.5× span) já
+        // eram: libera a memória deles (entrada 28).
+        if !retiredTiles.isEmpty {
+            let mLat = 111_132.0
+            let mLon = 111_320.0 * cos(center.latitude * .pi / 180)
+            let overlapDistance = Self.tileSpanMeters * 0.5
+            retiredTiles.removeAll { retired in
+                let east = (retired.center.longitude - center.longitude) * mLon
+                let north = (retired.center.latitude - center.latitude) * mLat
+                return (east * east + north * north).squareRoot() < overlapDistance
+            }
+        }
         evictOutsideWindowIfNeeded()
         let ms = Int(Date().timeIntervalSince(started) * 1000)
         FrameLogger.shared.logEvent("MapSnapshotCache: tile \(index + 1)/\(routeCenters.count) pronto em \(ms)ms (\(tiles.count) em cache)")

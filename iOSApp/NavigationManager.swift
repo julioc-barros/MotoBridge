@@ -91,9 +91,14 @@ public final class NavigationManager: NSObject, ObservableObject {
     /// Último recálculo — debounce: se o MKDirections devolver uma rota que o usuário
     /// TAMBÉM não vai seguir, não martela a API a cada fix de GPS.
     private var lastRerouteAt: Date?
-    private static let offRouteThresholdMeters: CLLocationDistance = 50
-    private static let offRouteStreakNeeded = 3
-    private static let rerouteDebounceSeconds: TimeInterval = 20
+    /// Entrada 28 (26º teste: "demora muito para perceber que eu mudei de rota") —
+    /// afrouxado de 50m/3 fixes/20s pra 40m/2 fixes/12s: a ~1 fix/s do GPS, o desvio
+    /// dispara em ~2s depois de passar dos 40m em vez de ~3s depois dos 50m, e a
+    /// re-tentativa (se ele continuar fora) vem em 12s em vez de 20s. 40m ainda é o
+    /// dobro do erro típico de GPS urbano (10-20m) — falso positivo continua improvável.
+    private static let offRouteThresholdMeters: CLLocationDistance = 40
+    private static let offRouteStreakNeeded = 2
+    private static let rerouteDebounceSeconds: TimeInterval = 12
 
     // MARK: - Trânsito em tempo real + rota alternativa (entrada 27, pedido do 25º teste:
     // "adicionar itens online como tráfego e tempo estimado com trânsito... um caminho
@@ -111,10 +116,18 @@ public final class NavigationManager: NSObject, ObservableObject {
     }() {
         didSet {
             UserDefaults.standard.set(trafficRoutingEnabled, forKey: "trafficRoutingEnabled")
-            if !trafficRoutingEnabled { trafficETAFactor = 1.0 } // desligou = ETA volta ao estático
+            if !trafficRoutingEnabled { // desligou = ETA volta ao estático, indicador some
+                trafficETAFactor = 1.0
+                trafficDelaySeconds = 0
+            }
             FrameLogger.shared.logEvent("Config: trânsito/rota alternativa \(trafficRoutingEnabled ? "LIGADO" : "DESLIGADO")")
         }
     }
+    /// Atraso por trânsito medido na última checagem (segundos, ≥0) — alimenta o
+    /// indicador "+X min trânsito" do PanelView e da sidebar do modo bloqueado (28º
+    /// pedido do 26º teste: "não vi nenhum negócio de tráfego com o celular bloqueado").
+    /// Zerado junto com o `trafficETAFactor` (rota nova/stop/toggle off).
+    @Published public private(set) var trafficDelaySeconds: TimeInterval = 0
     /// Timer da checagem periódica — criado em `beginTracking()`, morto no stop/chegada.
     private var trafficCheckTimer: Timer?
     /// Fator de correção do ETA por trânsito: (ETA com trânsito da última checagem) ÷
@@ -202,11 +215,20 @@ public final class NavigationManager: NSObject, ObservableObject {
         case .notDetermined:
             locationManager.requestWhenInUseAuthorization()
         case .authorizedWhenInUse:
+            // O iOS só mostra este prompt de upgrade UMA vez na vida do app — se o
+            // usuário recusar, chamadas futuras são no-op silencioso e o caminho passa
+            // a ser Ajustes (o banner da ContentView cobre isso). Com a entrada 28 o
+            // background funciona mesmo sem o upgrade; `.always` continua desejável
+            // (mais robusto contra o iOS encerrar o app).
             locationManager.requestAlwaysAuthorization()
         default:
             break
         }
     }
+
+    /// Status atual da autorização de localização — publicado pra ContentView mostrar o
+    /// aviso/atalho pros Ajustes quando não for `.authorizedAlways` (entrada 28).
+    @Published public private(set) var locationAuthStatus: CLAuthorizationStatus = .notDetermined
 
     // MARK: - Busca de destino
 
@@ -318,6 +340,7 @@ public final class NavigationManager: NSObject, ObservableObject {
         trafficCheckTimer?.invalidate()
         trafficCheckTimer = nil
         trafficETAFactor = 1.0
+        trafficDelaySeconds = 0
         isTrafficChecking = false
         locationManager.stopUpdatingLocation()
         if let frame = try? ECPNavigation.buildEndNavigationFrame() {
@@ -342,17 +365,24 @@ public final class NavigationManager: NSObject, ObservableObject {
     // MARK: - Tracking
 
     private func beginTracking() {
-        // Só funciona (não é rejeitado silenciosamente/não derruba o app) se `.authorizedAlways`
-        // JÁ tiver sido concedido E `UIBackgroundModes` incluir `location` (ver project.yml) —
-        // ambas são pré-requisito documentado da Apple pra essa propriedade. Sem `.always`
-        // (usuário só concedeu "Ao Usar o App"), a navegação simplesmente para de atualizar
-        // assim que a tela bloquear — mesma limitação de antes, só que sem crash.
-        if locationManager.authorizationStatus == .authorizedAlways {
+        // CORREÇÃO entrada 28 (achado dos logs do 26º teste: autorização travada em
+        // `.authorizedWhenInUse` em TODAS as sessões — o prompt de upgrade pra "Sempre"
+        // só aparece 1 vez na vida do app, e se o usuário escolher "Manter ao Usar",
+        // fica assim pra sempre a menos que mude nos Ajustes). O gate antigo exigia
+        // `.authorizedAlways`, mas a documentação da Apple permite
+        // `allowsBackgroundLocationUpdates` TAMBÉM com `.authorizedWhenInUse`, desde que
+        // `UIBackgroundModes` inclua `location` (inclui — ver project.yml) e as
+        // atualizações comecem em FOREGROUND (nosso fluxo: escolher rota → bloquear).
+        // `.always` só é obrigatório pra COMEÇAR updates já em background — não é o caso.
+        // Com whenInUse o iOS mostra a pílula azul de "app usando localização" — ok.
+        let auth = locationManager.authorizationStatus
+        if auth == .authorizedAlways || auth == .authorizedWhenInUse {
             locationManager.allowsBackgroundLocationUpdates = true
             // Sem isso, o iOS pode pausar as atualizações sozinho se achar que o usuário
             // "parou" (ex.: parado num sinal) — ruim pra navegação turn-by-turn.
             locationManager.pausesLocationUpdatesAutomatically = false
         }
+        FrameLogger.shared.logEvent("NavigationManager: beginTracking — autorização \(auth.rawValue) (3=whenInUse, 4=always), updates em background \(locationManager.allowsBackgroundLocationUpdates ? "LIGADOS" : "DESLIGADOS")")
         locationManager.startUpdatingLocation()
         updateTimer?.invalidate()
         // Mesma cadência do keepalive do handshake (3s) — suficiente pra UI de navegação,
@@ -407,6 +437,7 @@ public final class NavigationManager: NSObject, ObservableObject {
         trafficCheckTimer?.invalidate()
         trafficCheckTimer = nil
         trafficETAFactor = 1.0
+        trafficDelaySeconds = 0
         isTrafficChecking = false
         locationManager.stopUpdatingLocation()
         if let frame = try? ECPNavigation.buildEndNavigationFrame() {
@@ -497,8 +528,25 @@ public final class NavigationManager: NSObject, ObservableObject {
         isRerouting = true
         defer { isRerouting = false }
 
+        // VIÉS DE RUMO (entrada 28, 26º teste: "ele sempre me dá o caminho mais próximo
+        // e não entende quando eu pego outro caminho"): o MKDirections não aceita rumo
+        // ("heading") no request — partindo da coordenada crua, ele muitas vezes devolve
+        // uma rota que manda VOLTAR pro ponto mais próximo do trajeto velho (inclusive
+        // com retorno/U-turn). Truque padrão de apps de navegação: projetar a ORIGEM
+        // ~60m à frente no rumo atual do GPS — o snap-to-road do serviço cai na rua que
+        // o usuário JÁ escolheu, no sentido em que ele anda, e a rota nova segue o fluxo
+        // dele. Só com course confiável (≥0) e andando (>3m/s ≈ 11km/h); parado, a
+        // coordenada crua é mais segura (course de GPS parado é lixo).
+        var sourceCoordinate = location.coordinate
+        if location.course >= 0, location.speed > 3 {
+            sourceCoordinate = Self.coordinate(byProjecting: location.coordinate,
+                                               meters: 60,
+                                               courseDegrees: location.course)
+            FrameLogger.shared.logEvent("NavigationManager: recálculo com viés de rumo — origem projetada 60m à frente (course \(Int(location.course))°)")
+        }
+
         let request = MKDirections.Request()
-        request.source = MKMapItem(placemark: MKPlacemark(coordinate: location.coordinate))
+        request.source = MKMapItem(placemark: MKPlacemark(coordinate: sourceCoordinate))
         request.destination = destination
         request.transportType = .automobile
         request.requestsAlternateRoutes = false
@@ -515,9 +563,23 @@ public final class NavigationManager: NSObject, ObservableObject {
             adoptRoute(newRoute, from: location, logPrefix: "rota RECALCULADA")
         } catch {
             // Sem rede (5G caído, visto no 25º teste) ou erro do serviço: loga e segue com
-            // a rota velha — o debounce tenta de novo em ~20s se continuar fora dela.
+            // a rota velha — o debounce tenta de novo em ~12s se continuar fora dela.
             FrameLogger.shared.logEvent("NavigationManager: recálculo FALHOU (\(error.localizedDescription)) — mantendo rota atual, nova tentativa se seguir fora dela")
         }
+    }
+
+    /// Projeta uma coordenada `meters` metros na direção `courseDegrees` (0°=norte,
+    /// 90°=leste) — equiretangular local, erro sub-métrico nessa escala.
+    private static func coordinate(byProjecting coordinate: CLLocationCoordinate2D,
+                                    meters: Double,
+                                    courseDegrees: Double) -> CLLocationCoordinate2D {
+        let rad = courseDegrees * .pi / 180
+        let dNorth = cos(rad) * meters
+        let dEast = sin(rad) * meters
+        return CLLocationCoordinate2D(
+            latitude: coordinate.latitude + dNorth / 111_132.0,
+            longitude: coordinate.longitude + dEast / (111_320.0 * cos(coordinate.latitude * .pi / 180))
+        )
     }
 
     /// Troca a rota ativa em voo (usado pelo recálculo por desvio E pela troca por
@@ -531,6 +593,7 @@ public final class NavigationManager: NSObject, ObservableObject {
         offRouteStreak = 0
         // Rota nova = medição de trânsito velha não vale mais (era da rota anterior).
         trafficETAFactor = 1.0
+        trafficDelaySeconds = 0
         MapSnapshotCache.shared.routeDidChange(newRoute)
         FrameLogger.shared.logEvent(String(format: "NavigationManager: %@ — %.1f km, ~%.0f min", logPrefix, newRoute.distance / 1000, newRoute.expectedTravelTime / 60))
         sendCurrentNavInfo(distanceRemaining: newRoute.distance,
@@ -579,6 +642,9 @@ public final class NavigationManager: NSObject, ObservableObject {
                 : 0
             if staticETA > 60 { // perto da chegada a razão vira ruído
                 trafficETAFactor = min(2.0, max(0.5, sameish.expectedTravelTime / staticETA))
+                // Indicador "+X min trânsito" (entrada 28) — atraso absoluto, sem o teto
+                // do fator (o teto protege o ETA; o indicador quer o número medido).
+                trafficDelaySeconds = max(0, sameish.expectedTravelTime - staticETA)
                 FrameLogger.shared.logEvent(String(format: "TRÂNSITO: ETA com trânsito ~%.0f min (estático ~%.0f min, fator %.2f) — %d rota(s) na resposta", sameish.expectedTravelTime / 60, staticETA / 60, trafficETAFactor, candidates.count))
             }
 
@@ -703,6 +769,7 @@ extension NavigationManager: CLLocationManagerDelegate {
     public nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         let status = manager.authorizationStatus
         Task { @MainActor in
+            self.locationAuthStatus = status
             FrameLogger.shared.logEvent("NavigationManager: autorização de localização mudou pra \(status.rawValue) (3=whenInUse, 4=always)")
         }
     }

@@ -243,6 +243,39 @@ private struct NavigationTab: View {
             }
             .padding(.horizontal)
 
+            // Entrada 28 (achado dos logs do 26º teste: autorização travada em
+            // "Ao Usar o App" em todas as sessões). Com a correção do beginTracking o
+            // background já funciona assim mesmo, mas "Sempre" é mais robusto (o iOS
+            // trata o app com mais prioridade) — e o prompt de upgrade só aparece 1 vez
+            // na vida do app, então depois disso o único caminho é os Ajustes.
+            if navigation.locationAuthStatus == .authorizedWhenInUse {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Localização está em \"Ao Usar o App\". Pra navegação mais confiável com a tela bloqueada, mude pra \"Sempre\" nos Ajustes.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Button("Abrir Ajustes do MotoBridge") {
+                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                            UIApplication.shared.open(url)
+                        }
+                    }
+                    .font(.footnote.weight(.semibold))
+                }
+                .padding(.horizontal)
+            } else if navigation.locationAuthStatus == .denied || navigation.locationAuthStatus == .restricted {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Sem permissão de localização — a navegação não funciona. Libere nos Ajustes.")
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                    Button("Abrir Ajustes do MotoBridge") {
+                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                            UIApplication.shared.open(url)
+                        }
+                    }
+                    .font(.footnote.weight(.semibold))
+                }
+                .padding(.horizontal)
+            }
+
             if ble.state != .connected {
                 Text("Conecte no painel primeiro pra mandar a navegação por BLE.")
                     .font(.footnote)
