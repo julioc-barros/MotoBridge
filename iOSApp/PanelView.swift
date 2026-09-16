@@ -57,109 +57,141 @@ struct PanelView: View {
     }
 
     /// O layout "de verdade" do painel, desenhado em 1024×480 (ver comentário do arquivo).
+    ///
+    /// REDESIGN entrada 31 (lote C, "estilo CarPlay"): a sidebar fixa de 230pt virou
+    /// cartões flutuantes SOBRE o mapa em tela cheia — banner de manobra no topo-esquerdo,
+    /// barra de chegada embaixo-esquerdo, velocidade embaixo-direito. O mapa ganha os
+    /// 1024×480 inteiros (antes só 794), e todas as fontes SUBIRAM (lote B, "fontes
+    /// maiores": manobra 64→76, distância 44→58, instrução 20→26, velocidade 40→54).
     private var panelCanvas: some View {
-        HStack(spacing: 0) {
-            sidebar
-                .frame(width: 230)
-                .background(Color.black)
-
+        ZStack {
             PanelMapView(
                 route: navigation.route,
                 location: navigation.lastLocation,
                 showsTraffic: navigation.trafficRoutingEnabled
             )
-            // Relógio da entrada 28 REMOVIDO (feedback: o painel da moto já mostra
-            // relógio/velocidade/conexão abaixo do espelhamento). Atribuição OSM
-            // (entrada 29) — obrigatória pela licença dos tiles.
-            .overlay(alignment: .bottomTrailing) {
-                Text("© OpenStreetMap © CARTO")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.gray)
-                    .padding(.horizontal, 4)
-                    .background(Color.black.opacity(0.5))
-                    .padding(4)
-            }
-        }
-        .background(Color.black)
-    }
 
-    /// Barra lateral fixa: manobra, distância até ela, instrução, e embaixo ETA/restante/
-    /// velocidade — fontes grandes, alto contraste, tema escuro (legível com sol e viseira).
-    private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 8) {
             if let info = navigation.lastSentInfo {
-                Image(systemName: Self.maneuverSymbol(crossCode: info.crossCode))
-                    .font(.system(size: 64, weight: .bold))
-                    .foregroundStyle(.white)
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.top, 12)
-
-                Text(Self.formatDistance(info.crossDestDis))
-                    .font(.system(size: 44, weight: .heavy, design: .rounded))
-                    .foregroundStyle(.green)
-                    .frame(maxWidth: .infinity, alignment: .center)
-
-                Text(info.roadName.isEmpty ? (navigation.destinationName ?? "Navegando…") : info.roadName)
-                    .font(.system(size: 20, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .lineLimit(3)
-                    .minimumScaleFactor(0.6)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                Spacer()
-
-                // Trânsito (entrada 28): atraso medido na última checagem de 5 min —
-                // mesma regra do modo bloqueado: só desenha com atraso ≥1 min.
-                if navigation.trafficDelaySeconds >= 60 {
-                    Text("+\(Int((navigation.trafficDelaySeconds / 60).rounded())) min trânsito")
-                        .font(.system(size: 18, weight: .bold))
-                        .foregroundStyle(.orange)
-                        .frame(maxWidth: .infinity, alignment: .center)
+                VStack {
+                    HStack {
+                        maneuverBanner(info: info)
+                        Spacer()
+                    }
+                    Spacer()
+                    HStack(alignment: .bottom) {
+                        arrivalBar(info: info)
+                        Spacer()
+                        speedCard(info: info)
+                    }
                 }
-
-                bottomStats(info: info)
+                .padding(16)
             } else {
-                Spacer()
                 ProgressView("Aguardando GPS…")
                     .tint(.white)
                     .foregroundStyle(.white)
-                    .frame(maxWidth: .infinity, alignment: .center)
-                Spacer()
+                    .padding(24)
+                    .background(Self.cardBackground)
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .background(Color.black)
+        // Relógio da entrada 28 REMOVIDO (feedback: o painel da moto já mostra
+        // relógio/velocidade/conexão abaixo do espelhamento). Atribuição OSM
+        // (entrada 29) — obrigatória pela licença dos tiles. Topo-direito desde a
+        // entrada 31 (o canto de baixo agora tem o cartão de velocidade).
+        .overlay(alignment: .topTrailing) {
+            Text("© OpenStreetMap")
+                .font(.system(size: 10))
+                .foregroundStyle(.gray)
+                .padding(.horizontal, 4)
+                .background(Color.black.opacity(0.5))
+                .padding(4)
+        }
     }
 
-    private func bottomStats(info: ECPNavigation.NaviInfo) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                statBlock(value: Self.formatDistance(info.remainDis), label: "restante")
-                Spacer()
-                statBlock(value: Self.formatETA(seconds: info.remainTimeSeconds), label: "chegada")
-            }
-            HStack(alignment: .firstTextBaseline, spacing: 4) {
-                Text("\(info.speedKmh)")
-                    .font(.system(size: 40, weight: .heavy, design: .rounded))
+    /// Fundo comum dos cartões: preto translúcido + canto arredondado (o "vidro" do
+    /// CarPlay real é Material, mas Material sobre MKMapView + captura ReplayKit +
+    /// H264 vira borrão cinza — opacidade fixa comprime melhor e lê melhor no sol).
+    private static var cardBackground: some View {
+        RoundedRectangle(cornerRadius: 20, style: .continuous)
+            .fill(Color.black.opacity(0.78))
+    }
+
+    /// Banner de manobra (topo-esquerdo): seta + distância lado a lado, instrução embaixo.
+    private func maneuverBanner(info: ECPNavigation.NaviInfo) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 14) {
+                Image(systemName: Self.maneuverSymbol(crossCode: info.crossCode))
+                    .font(.system(size: 76, weight: .bold))
                     .foregroundStyle(.white)
-                Text("km/h")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(.gray)
+                Text(Self.formatDistance(info.crossDestDis))
+                    .font(.system(size: 58, weight: .heavy, design: .rounded))
+                    .foregroundStyle(.green)
             }
-            .frame(maxWidth: .infinity, alignment: .center)
+            Text(info.roadName.isEmpty ? (navigation.destinationName ?? "Navegando…") : info.roadName)
+                .font(.system(size: 26, weight: .semibold))
+                .foregroundStyle(.white)
+                .lineLimit(2)
+                .minimumScaleFactor(0.6)
         }
-        .padding(.bottom, 8)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 12)
+        .frame(maxWidth: 460, alignment: .leading)
+        .background(Self.cardBackground)
     }
 
-    private func statBlock(value: String, label: String) -> some View {
+    /// Barra de chegada (embaixo-esquerdo): horário de chegada (lote B) + restante +
+    /// tempo — os três mostradores da barra inferior do CarPlay.
+    private func arrivalBar(info: ECPNavigation.NaviInfo) -> some View {
+        HStack(spacing: 22) {
+            arrivalStat(value: arrivalTimeText(fallbackSeconds: info.remainTimeSeconds),
+                        label: "chegada", valueColor: .green)
+            arrivalStat(value: Self.formatDistance(info.remainDis),
+                        label: "restante", valueColor: .white)
+            arrivalStat(value: Self.formatETA(seconds: info.remainTimeSeconds),
+                        label: "tempo", valueColor: .white)
+            // Trânsito (entrada 28): atraso medido na última checagem de 5 min —
+            // mesma regra do modo bloqueado: só desenha com atraso ≥1 min.
+            if navigation.trafficDelaySeconds >= 60 {
+                arrivalStat(value: "+\(Int((navigation.trafficDelaySeconds / 60).rounded())) min",
+                            label: "trânsito", valueColor: .orange)
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 10)
+        .background(Self.cardBackground)
+    }
+
+    private func arrivalStat(value: String, label: String, valueColor: Color) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             Text(value)
-                .font(.system(size: 22, weight: .bold, design: .rounded))
-                .foregroundStyle(.white)
+                .font(.system(size: 34, weight: .heavy, design: .rounded))
+                .foregroundStyle(valueColor)
             Text(label)
-                .font(.system(size: 13, weight: .medium))
+                .font(.system(size: 15, weight: .medium))
                 .foregroundStyle(.gray)
         }
+    }
+
+    /// Velocidade atual (embaixo-direito), estilo mostrador.
+    private func speedCard(info: ECPNavigation.NaviInfo) -> some View {
+        VStack(spacing: 0) {
+            Text("\(info.speedKmh)")
+                .font(.system(size: 54, weight: .heavy, design: .rounded))
+                .foregroundStyle(.white)
+            Text("km/h")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(.gray)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 8)
+        .background(Self.cardBackground)
+    }
+
+    /// Horário de chegada como relógio ("18:42") — lote B. Usa o `arrivalTime` publicado
+    /// (já com correção de trânsito); fallback pro cálculo local se ainda for nil.
+    private func arrivalTimeText(fallbackSeconds: Int) -> String {
+        let date = navigation.arrivalTime ?? Date().addingTimeInterval(TimeInterval(max(0, fallbackSeconds)))
+        return date.formatted(date: .omitted, time: .shortened)
     }
 
     /// Ícone SF Symbol pro `crossCode` — MESMO palpite heurístico do
@@ -219,7 +251,12 @@ private struct PanelMapView: UIViewRepresentable {
         map.showsUserLocation = true
         map.pointOfInterestFilter = .excludingAll
         map.showsBuildings = false
-        map.isPitchEnabled = false
+        // Entrada 31 (lote C): mapa INCLINADO estilo navegação de verdade. `isPitchEnabled`
+        // precisa ser true pra câmera programática com pitch valer (com false o MKMapView
+        // zera o pitch aplicado) — interação do usuário continua toda desligada pelo
+        // `isUserInteractionEnabled` acima. SÓ aqui no foreground: o modo bloqueado
+        // (MapFrameSource) segue plano — compositor CPU 2D, sem projeção 3D.
+        map.isPitchEnabled = true
         // Entrada 29: base OSM (mesmo template/tema do modo bloqueado) NO LUGAR do mapa
         // Apple — `canReplaceMapContent` esconde a base da Apple e o MKMapView vira só
         // motor de câmera/render dos nossos tiles. Mesmo nível (.aboveRoads) da polyline:
@@ -256,10 +293,13 @@ private struct PanelMapView: UIViewRepresentable {
             if location.course >= 0 {
                 context.coordinator.lastHeading = location.course
             }
+            // Pitch 55° (entrada 31, lote C): visão inclinada "por cima do guidão", como
+            // CarPlay/Waze. Distância um pouco maior que os 600 planos — inclinada, a
+            // mesma distância mostraria menos rua à frente.
             let camera = MKMapCamera(
                 lookingAtCenter: location.coordinate,
-                fromDistance: 600,
-                pitch: 0,
+                fromDistance: 700,
+                pitch: 55,
                 heading: context.coordinator.lastHeading
             )
             map.setCamera(camera, animated: true)

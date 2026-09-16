@@ -15,7 +15,7 @@ import MotoBridgeProtocol
 /// Resultado em campo: bloqueou o celular → 0 frames sintéticos → painel starved → sessão
 /// morta → tela de QR. Esta versão desenha o frame inteiro com Core Graphics puro
 /// (CPU-only, sem Metal em NENHUM ponto do caminho sintético — ver também o path CPU de
-/// `MirrorVideoPipeline.feedSyntheticFrame`): fundo escuro + polyline da rota (projeção
+/// `MirrorVideoPipeline.feedSyntheticFrame`): tiles OSM (ou fundo claro sem tile) + polyline da rota (projeção
 /// equiretangular local, course-up) + marcador de posição + sidebar com manobra/
 /// distância/via/ETA/velocidade — o mesmo conteúdo do `PanelView`, redesenhado sem UIKit
 /// de tela. O risco restante da Fase 2 (o VTCompressionSession de hardware codificar em
@@ -29,19 +29,20 @@ import MotoBridgeProtocol
 final class MapFrameSource {
     static let shared = MapFrameSource()
 
-    /// ~3 frames/s — subido de 1fps após o 25º teste ("as vezes eu ja virei a rua e ele
-    /// ainda mostrava que eu tava la atras"): a 50 km/h, 1s de frame = 14m de atraso só
-    /// de cadência, somado ao delay de encode+rede+decode do painel dava 2-4s (~30-60m)
-    /// de posição defasada. O render CPU mede 1-6ms/frame em campo, então 3fps continua
-    /// barato; cada frame ainda vira keyframe H264 (ver `feedSyntheticFrame`) — o custo
-    /// real é rádio/encoder, e 3× ainda é ~7× menor que os 20fps do mirror normal.
+    /// 5 frames/s (entrada 31, lote C — teste de campo): subido de 3fps pra deixar o
+    /// giro/avanço do mapa mais fluido no modo bloqueado. Histórico: 1fps original;
+    /// 3fps na entrada 26 (25º teste, "já virei a rua e ele ainda mostrava que eu tava
+    /// lá atrás"). O render CPU mede 1-6ms/frame em campo — a 5fps segue <5% de um
+    /// núcleo; cada frame ainda vira keyframe H264 (ver `feedSyntheticFrame`), então o
+    /// custo real é rádio/encoder (~4× menor que os 20fps do mirror normal). SE o 28º
+    /// teste mostrar contenção (queda de mirror/BLE em background), voltar pra 0.34.
     /// Trabalha em conjunto com o dead-reckoning (`deadReckonedCoordinate`), que corrige
     /// o resto da latência DESENHANDO a posição onde a moto deve estar AGORA.
-    private static let frameInterval: TimeInterval = 0.34
+    private static let frameInterval: TimeInterval = 0.2
 
     /// Queue só pro TICK do timer (mesma lógica anti-contenção de main thread dos outros
-    /// arquivos) — o render em si roda na MainActor: é síncrono, barato (poucos ms a
-    /// 1fps) e evita qualquer risco de concorrência com `NavigationManager`/pipeline
+    /// arquivos) — o render em si roda na MainActor: é síncrono, barato (1-6ms/frame,
+    /// <5% de um núcleo mesmo a 5fps) e evita qualquer risco de concorrência com `NavigationManager`/pipeline
     /// (ambos @MainActor). Sem compilador local, simplicidade > paralelismo aqui.
     private let queue = DispatchQueue(label: "com.motobridge.mirror.mapframe", qos: .utility)
 
@@ -201,7 +202,8 @@ final class MapFrameSource {
             routeCoords: cachedCoords,
             tiles: mapTiles,
             info: navigation.lastSentInfo,
-            trafficDelaySeconds: navigation.trafficDelaySeconds
+            trafficDelaySeconds: navigation.trafficDelaySeconds,
+            arrivalTime: navigation.arrivalTime
         )
         MirrorVideoPipeline.shared.feedSyntheticFrame(image)
         framesFed += 1
@@ -421,7 +423,7 @@ final class MapFrameSource {
 
     private static let sidebarWidth: CGFloat = 230
     /// Alcance vertical visível do mapa em metros — ~500m de estrada à frente dá contexto
-    /// suficiente a 1fps sem deixar a polyline fina demais.
+    /// suficiente sem deixar a polyline fina demais (valia a 1fps, segue valendo a 5fps).
     private static let visibleSpanMeters: CGFloat = 500
     /// Máximo de pontos desenhados da polyline — rotas longas têm milhares; decimar por
     /// stride mantém o desenho O(600) sem mudar a forma visível da rota.
@@ -437,7 +439,8 @@ final class MapFrameSource {
         routeCoords: [CLLocationCoordinate2D],
         tiles: [MapSnapshotCache.Tile],
         info: ECPNavigation.NaviInfo?,
-        trafficDelaySeconds: TimeInterval
+        trafficDelaySeconds: TimeInterval,
+        arrivalTime: Date?
     ) -> UIImage {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1 // pixels puros — o pipeline espera exatamente width×height
@@ -445,15 +448,17 @@ final class MapFrameSource {
         return renderer.image { ctx in
             let cg = ctx.cgContext
 
-            // Fundo: sidebar preta, área de mapa cinza bem escuro (distinguível da sidebar).
+            // Fundo: sidebar preta, área de mapa cinza CLARO (entrada 31 — os tiles OSM
+            // oficiais são tema claro; fundo escuro deixava frestas pretas nas emendas
+            // e no fallback vetorial o contraste invertia em relação aos tiles).
             UIColor.black.setFill()
             cg.fill(CGRect(origin: .zero, size: size))
             let mapRect = CGRect(x: sidebarWidth, y: 0, width: size.width - sidebarWidth, height: size.height)
-            UIColor(white: 0.12, alpha: 1).setFill()
+            UIColor(white: 0.93, alpha: 1).setFill()
             cg.fill(mapRect)
 
             drawMap(cg, mapRect: mapRect, center: center, heading: heading, routeCoords: routeCoords, tiles: tiles)
-            drawSidebar(size: size, info: info, trafficDelaySeconds: trafficDelaySeconds)
+            drawSidebar(size: size, info: info, trafficDelaySeconds: trafficDelaySeconds, arrivalTime: arrivalTime)
 
             // Selo do modo (mesma função da versão antiga: deixar claro no painel que é o
             // fallback de celular bloqueado, não o mirror real travado).
@@ -467,13 +472,14 @@ final class MapFrameSource {
 
             // Relógio da entrada 28 REMOVIDO (feedback: o painel da moto já mostra
             // relógio/velocidade/conexão abaixo do espelhamento). No lugar, a atribuição
-            // dos tiles OSM (entrada 29 — obrigatória pela licença ODbL/CARTO).
+            // dos tiles OSM (entrada 29 — obrigatória pela licença ODbL; entrada 31:
+            // sem CARTO, tile oficial OSM).
             let attributionAttrs: [NSAttributedString.Key: Any] = [
                 .font: UIFont.systemFont(ofSize: 10, weight: .regular),
                 .foregroundColor: UIColor.lightGray,
                 .backgroundColor: UIColor.black.withAlphaComponent(0.5),
             ]
-            let attribution = " © OpenStreetMap © CARTO " as NSString
+            let attribution = " © OpenStreetMap " as NSString
             let attributionSize = attribution.size(withAttributes: attributionAttrs)
             attribution.draw(
                 at: CGPoint(x: mapRect.maxX - attributionSize.width - 6,
@@ -601,9 +607,14 @@ final class MapFrameSource {
         cg.restoreGState()
     }
 
-    /// Sidebar com o MESMO conteúdo do `PanelView.sidebar` (manobra, distância, via,
+    /// Sidebar com o MESMO conteúdo dos cartões do `PanelView` (manobra, distância, via,
     /// restante/chegada, velocidade) — desenhada à mão porque aqui não tem SwiftUI.
-    private static func drawSidebar(size: CGSize, info: ECPNavigation.NaviInfo?, trafficDelaySeconds: TimeInterval) {
+    /// Entrada 31: fontes MAIORES (lote B — distância 44→50, via 20→24, stats 22→26,
+    /// velocidade 40→46) e "chegada" agora é HORÁRIO ("18:42", verde), não duração.
+    /// O modo bloqueado mantém o layout de sidebar (não os cartões flutuantes do
+    /// PanelView): compositor CPU 2D — cartões translúcidos sobre tiles custariam
+    /// blending extra por frame a 5fps sem ganho de leitura.
+    private static func drawSidebar(size: CGSize, info: ECPNavigation.NaviInfo?, trafficDelaySeconds: TimeInterval, arrivalTime: Date?) {
         let margin: CGFloat = 14
         let contentWidth = sidebarWidth - margin * 2
 
@@ -638,31 +649,31 @@ final class MapFrameSource {
 
         // Distância até a manobra — verde, grande, centralizada.
         let distanceAttrs: [NSAttributedString.Key: Any] = [
-            .font: UIFont.systemFont(ofSize: 44, weight: .heavy),
+            .font: UIFont.systemFont(ofSize: 50, weight: .heavy),
             .foregroundColor: UIColor.systemGreen,
         ]
         let distance = formatDistance(info.crossDestDis) as NSString
         let distanceSize = distance.size(withAttributes: distanceAttrs)
         distance.draw(at: CGPoint(x: (sidebarWidth - distanceSize.width) / 2, y: 100), withAttributes: distanceAttrs)
 
-        // Nome da via (quebra em até ~3 linhas dentro do rect).
+        // Nome da via (quebra em até ~2 linhas dentro do rect — fonte maior, menos linhas).
         let roadAttrs: [NSAttributedString.Key: Any] = [
-            .font: UIFont.systemFont(ofSize: 20, weight: .semibold),
+            .font: UIFont.systemFont(ofSize: 24, weight: .semibold),
             .foregroundColor: UIColor.white,
         ]
         let road = (info.roadName.isEmpty ? "Navegando…" : info.roadName) as NSString
-        road.draw(in: CGRect(x: margin, y: 160, width: contentWidth, height: 84), withAttributes: roadAttrs)
+        road.draw(in: CGRect(x: margin, y: 166, width: contentWidth, height: 84), withAttributes: roadAttrs)
 
         // Bloco inferior: restante | chegada, e velocidade centralizada embaixo.
         let valueAttrs: [NSAttributedString.Key: Any] = [
-            .font: UIFont.systemFont(ofSize: 22, weight: .bold),
+            .font: UIFont.systemFont(ofSize: 26, weight: .bold),
             .foregroundColor: UIColor.white,
         ]
         let labelAttrs: [NSAttributedString.Key: Any] = [
-            .font: UIFont.systemFont(ofSize: 13, weight: .medium),
+            .font: UIFont.systemFont(ofSize: 15, weight: .medium),
             .foregroundColor: UIColor.gray,
         ]
-        let statsY = size.height - 120
+        let statsY = size.height - 130
 
         // Trânsito (entrada 28): "+X min trânsito" em laranja acima do bloco de stats,
         // só quando a última checagem mediu atraso ≥60s (senão é ruído — não desenha).
@@ -670,13 +681,13 @@ final class MapFrameSource {
         if trafficDelaySeconds >= 60 {
             let delayMinutes = Int((trafficDelaySeconds / 60).rounded())
             let trafficAttrs: [NSAttributedString.Key: Any] = [
-                .font: UIFont.systemFont(ofSize: 18, weight: .bold),
+                .font: UIFont.systemFont(ofSize: 20, weight: .bold),
                 .foregroundColor: UIColor.systemOrange,
             ]
             let traffic = "+\(delayMinutes) min trânsito" as NSString
             let trafficSize = traffic.size(withAttributes: trafficAttrs)
             traffic.draw(
-                at: CGPoint(x: (sidebarWidth - trafficSize.width) / 2, y: statsY - 30),
+                at: CGPoint(x: (sidebarWidth - trafficSize.width) / 2, y: statsY - 34),
                 withAttributes: trafficAttrs
             )
         }
@@ -684,19 +695,27 @@ final class MapFrameSource {
         (formatDistance(info.remainDis) as NSString)
             .draw(at: CGPoint(x: margin, y: statsY), withAttributes: valueAttrs)
         ("restante" as NSString)
-            .draw(at: CGPoint(x: margin, y: statsY + 26), withAttributes: labelAttrs)
-        let eta = formatETA(seconds: info.remainTimeSeconds) as NSString
-        let etaSize = eta.size(withAttributes: valueAttrs)
-        eta.draw(at: CGPoint(x: sidebarWidth - margin - etaSize.width, y: statsY), withAttributes: valueAttrs)
+            .draw(at: CGPoint(x: margin, y: statsY + 32), withAttributes: labelAttrs)
+        // Chegada como HORÁRIO (entrada 31, lote B — mesma fonte de verdade do app/painel:
+        // `NavigationManager.arrivalTime`). Fallback local por remainTimeSeconds cobre o
+        // frame raro entre o info chegar e o published atualizar.
+        let arrivalDate = arrivalTime ?? Date().addingTimeInterval(TimeInterval(max(0, info.remainTimeSeconds)))
+        let etaValueAttrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.systemFont(ofSize: 26, weight: .bold),
+            .foregroundColor: UIColor.systemGreen,
+        ]
+        let eta = arrivalDate.formatted(date: .omitted, time: .shortened) as NSString
+        let etaSize = eta.size(withAttributes: etaValueAttrs)
+        eta.draw(at: CGPoint(x: sidebarWidth - margin - etaSize.width, y: statsY), withAttributes: etaValueAttrs)
         let etaLabel = "chegada" as NSString
         let etaLabelSize = etaLabel.size(withAttributes: labelAttrs)
         etaLabel.draw(
-            at: CGPoint(x: sidebarWidth - margin - etaLabelSize.width, y: statsY + 26),
+            at: CGPoint(x: sidebarWidth - margin - etaLabelSize.width, y: statsY + 32),
             withAttributes: labelAttrs
         )
 
         let speedAttrs: [NSAttributedString.Key: Any] = [
-            .font: UIFont.systemFont(ofSize: 40, weight: .heavy),
+            .font: UIFont.systemFont(ofSize: 46, weight: .heavy),
             .foregroundColor: UIColor.white,
         ]
         let unitAttrs: [NSAttributedString.Key: Any] = [
@@ -709,7 +728,7 @@ final class MapFrameSource {
         let unitSize = unit.size(withAttributes: unitAttrs)
         let totalWidth = speedSize.width + unitSize.width
         let speedX = (sidebarWidth - totalWidth) / 2
-        let speedY = size.height - 58
+        let speedY = size.height - 64
         speed.draw(at: CGPoint(x: speedX, y: speedY), withAttributes: speedAttrs)
         unit.draw(
             at: CGPoint(x: speedX + speedSize.width, y: speedY + speedSize.height - unitSize.height - 6),
@@ -739,11 +758,6 @@ final class MapFrameSource {
         return "\(meters) m"
     }
 
-    private static func formatETA(seconds: Int) -> String {
-        let minutes = max(0, seconds) / 60
-        if minutes >= 60 {
-            return "\(minutes / 60)h\(String(format: "%02d", minutes % 60))"
-        }
-        return "\(minutes) min"
-    }
+    // formatETA(seconds:) removido na entrada 31: a sidebar agora mostra HORÁRIO de
+    // chegada (não duração) — a duração continua visível no PanelView (foreground).
 }

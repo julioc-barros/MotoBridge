@@ -80,13 +80,6 @@ public final class BLEManager: NSObject, ObservableObject {
     /// Evita mandar cmd 82 de novo a cada ping de keepalive depois que a ponte já foi
     /// oferecida uma vez nesta sessão de conexão.
     private var didOfferWifiBridge = false
-    /// Experimento de telemetria (entrada 30): manda cmd 49 (VAN_HANDSHAKE, payload
-    /// vazio) UMA vez por conexão, logo após o handshake fechar (status 2). Hipótese:
-    /// o painel só começa a empurrar cmd 50/51 (telemetria) depois desse handshake de
-    /// dados do veículo — em NENHUMA captura real jamais apareceu um cmd 50, e esse é
-    /// o único gatilho documentado no app oficial que nunca tentamos. Se o painel
-    /// responder, os frames aparecem no log (RX 50/51/52) e na aba Telemetria.
-    private var didSendVanHandshake = false
     /// Evita chamar `NEHotspotConfigurationManager.apply` de novo a cada cmd80 com
     /// status=1 (o painel manda esse status repetidamente enquanto espera o celular
     /// entrar no AP dele) — uma tentativa por sessão de conexão.
@@ -104,8 +97,10 @@ public final class BLEManager: NSObject, ObservableObject {
     /// ajuda a ver o padrão (ex.: "reconectou 4x em 3min" é o mesmo Bug B de sempre).
     private var autoReconnectCount = 0
 
-    /// Frames C2P (moto -> celular) já reassemblados e prontos pra quem quiser consumir
-    /// (ex.: a camada de telemetria). Publicado via Combine pra não travar o BLE thread.
+    /// Frames C2P (moto -> celular) já reassemblados e prontos pra quem quiser consumir.
+    /// Hoje sem assinantes (a camada de telemetria foi removida na entrada 31 — o painel
+    /// nunca envia telemetria), mas fica como ponto de extensão barato. Publicado via
+    /// Combine pra não travar o BLE thread.
     public let incomingFrames = PassthroughSubject<ECPFrame.Parsed, Never>()
 
     /// Queue dedicada pro CBCentralManager — 2026-09-08→2026-09-10: antes usava `queue: nil`
@@ -190,9 +185,31 @@ public final class BLEManager: NSObject, ObservableObject {
     /// os listeners, então a condição `isStarted` nunca é true no scan seguinte.
     private var scanEscalationTimer: Timer?
     private static let scanEscalationTimeout: TimeInterval = 20.0
+    /// Bug A (entrada 31, logs 12–15/09): nº de "chutes" já dados na sessão zumbi do
+    /// painel durante o scan atual — só pra log (ver `kickZombieMirrorSession`).
+    private var zombieKickCount = 0
+    /// true durante a janela de ~2.5s em que o chute do Bug A mantém os listeners
+    /// reabertos — impede o tick seguinte da escalada de interpretar `isStarted == true`
+    /// como "sessão zumbi com listeners abertos" e disparar um reset completo em cima
+    /// do próprio chute.
+    private var isZombieKickInProgress = false
     /// Guarda de reentrância do `fullResetAndReconnect` (watchdog + janela de graça +
     /// escalada do scan podem pedir reset quase juntos).
     private var isFullResetInProgress = false
+    /// Bug B (entrada 31, log 15/09 21:46): timer DEDICADO do rearme do reset completo.
+    /// Antes o rearme usava o `reconnectTimer` COMPARTILHADO — `didDisconnectPeripheral`
+    /// e `startScan` invalidam/reatribuem esse timer o tempo todo, e quando isso
+    /// acontecia antes do clear de 3s rodar, `isFullResetInProgress` ficava presa em
+    /// true pra sempre: todo reset seguinte virava no-op ("reset já em andamento") e o
+    /// watchdog escalou 15s→50s→85s em `connectedMirrorOnly` com TODAS as portas mortas
+    /// sem nunca resetar — o usuário teve que apertar "Reiniciar conexão" na mão.
+    private var fullResetRearmTimer: Timer?
+    /// Failsafe do Bug B: momento em que o reset atual começou. Se um novo pedido de
+    /// reset chegar com a flag ainda true há mais de `fullResetStuckTimeout` (o rearm
+    /// inteiro leva 3s — 10s é folga generosa), a flag é considerada órfã e o reset
+    /// passa mesmo assim, em vez de ficar bloqueado até intervenção manual.
+    private var fullResetStartedAt: Date?
+    private static let fullResetStuckTimeout: TimeInterval = 10.0
     /// Momento do último re-convite LEVE (`reconnectMirrorBridge`) disparado pelo
     /// `mirrorSessionRecoveryNeeded`. Se o watchdog reportar a mesma morte de novo dentro
     /// de `lightRecoveryEscalationWindow`, o convite não funcionou → reset completo.
@@ -297,14 +314,51 @@ public final class BLEManager: NSObject, ObservableObject {
             }
         }
 
-        // Escalada (25º teste) — ver comentário de `scanEscalationTimer`.
+        // Escalada (25º teste + Bug A, entrada 31) — agora REPETITIVA, com dois casos:
+        //  1. Listeners ainda abertos (caso original do 25º teste): reset completo, 1×
+        //     por episódio (o próprio reset fecha os listeners e invalida este timer).
+        //  2. Listeners FECHADOS (scan pós-reset — Bug A, logs 12–15/09): o painel às
+        //     vezes NÃO re-anuncia BLE mesmo com nossos listeners fechados — ele segura
+        //     a sessão de mirror antiga como zumbi (o FIN/RST da queda provavelmente se
+        //     perdeu no mesmo WiFi instável que causou o reset) e o scan roda pra sempre
+        //     em "SCAN [sem match]". A escalada antiga exigia `isStarted`, sempre false
+        //     aqui, então NUNCA disparava de novo. Agora: chuta a sessão zumbi
+        //     (`kickZombieMirrorSession`) a cada tick, quantas vezes precisar.
         scanEscalationTimer?.invalidate()
-        scanEscalationTimer = Timer.scheduledTimer(withTimeInterval: Self.scanEscalationTimeout, repeats: false) { [weak self] _ in
+        zombieKickCount = 0
+        scanEscalationTimer = Timer.scheduledTimer(withTimeInterval: Self.scanEscalationTimeout, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.state == .scanning, !self.didFindPeripheral,
-                      !self.userInitiatedDisconnect,
-                      MirrorStreamListener.shared.isStarted else { return }
-                self.fullResetAndReconnect(reason: "scan sem achados por \(Int(Self.scanEscalationTimeout))s com listeners de mirror ainda abertos — painel provavelmente preso em sessão zumbi")
+                      !self.userInitiatedDisconnect, !self.isZombieKickInProgress else { return }
+                if MirrorStreamListener.shared.isStarted {
+                    self.fullResetAndReconnect(reason: "scan sem achados por \(Int(Self.scanEscalationTimeout))s com listeners de mirror ainda abertos — painel provavelmente preso em sessão zumbi")
+                } else {
+                    self.kickZombieMirrorSession()
+                }
+            }
+        }
+    }
+
+    /// Bug A (entrada 31): "chute" na sessão de mirror zumbi que o painel segura após um
+    /// reset completo. Reabre os listeners por ~2.5s — o painel, que acha a sessão viva,
+    /// reconecta as portas na hora — e fecha de novo, agora com FIN/RST entregues em
+    /// conexões recém-estabelecidas → o painel derruba a sessão zumbi e volta a anunciar
+    /// BLE. Sem isso, o campo mostrou scans infinitos que só o kill do app resolvia.
+    private func kickZombieMirrorSession() {
+        zombieKickCount += 1
+        isZombieKickInProgress = true
+        FrameLogger.shared.logEvent("Bug A: scan sem achados e listeners fechados — chute #\(zombieKickCount) na sessão zumbi (reabrindo listeners por 2.5s pra entregar o RST e forçar o painel a re-anunciar BLE)")
+        MirrorStreamListener.shared.start()
+        Timer.scheduledTimer(withTimeInterval: 2.5, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isZombieKickInProgress = false
+                // Se o usuário desconectou ou o scan já achou/conectou nesse meio tempo,
+                // não mexe nos listeners (disconnect() já os fechou; se conectou, o cmd 83
+                // vai reaproveitá-los — start() é idempotente).
+                guard !self.userInitiatedDisconnect, self.state == .scanning else { return }
+                MirrorStreamListener.shared.stop()
+                FrameLogger.shared.logEvent("Bug A: chute #\(self.zombieKickCount) concluído — listeners fechados de novo; scan segue rodando")
             }
         }
     }
@@ -328,12 +382,15 @@ public final class BLEManager: NSObject, ObservableObject {
         fallbackScanTimer = nil
         scanEscalationTimer?.invalidate()
         scanEscalationTimer = nil
+        fullResetRearmTimer?.invalidate()
+        fullResetRearmTimer = nil
         isFullResetInProgress = false
+        fullResetStartedAt = nil
+        isZombieKickInProgress = false
         lastLightMirrorRecoveryAt = nil
         handshakeTimerSource?.cancel()
         handshakeTimerSource = nil
         didOfferWifiBridge = false
-        didSendVanHandshake = false
         didAttemptPanelWifiJoin = false
         lastKnownPanelIP = nil
         lastMirrorReconnectAttempt = nil
@@ -389,6 +446,7 @@ public final class BLEManager: NSObject, ObservableObject {
         FrameLogger.shared.logEvent("UI: usuário tocou \"Reiniciar conexão\"")
         userInitiatedDisconnect = false
         isFullResetInProgress = false
+        fullResetStartedAt = nil
         fullResetAndReconnect(reason: "pedido manual do usuário (Reiniciar conexão)")
     }
 
@@ -423,11 +481,22 @@ public final class BLEManager: NSObject, ObservableObject {
             FrameLogger.shared.logEvent("fullResetAndReconnect: ignorado — usuário pediu desconexão")
             return
         }
-        guard !isFullResetInProgress else {
-            FrameLogger.shared.logEvent("fullResetAndReconnect: ignorado — reset já em andamento")
-            return
+        if isFullResetInProgress {
+            // Failsafe do Bug B (entrada 31): se a flag está presa há mais que o ciclo
+            // inteiro de rearme (3s + folga), o timer de rearme morreu no caminho — a
+            // flag é órfã. Ignorar a guarda aqui é o que evita o cenário do log 15/09
+            // 21:46 (todas as portas mortas, watchdog reportando, e cada reset virando
+            // no-op até o usuário resetar na mão).
+            if let startedAt = fullResetStartedAt,
+               Date().timeIntervalSince(startedAt) > Self.fullResetStuckTimeout {
+                FrameLogger.shared.logEvent("fullResetAndReconnect: flag de reset presa há \(Int(Date().timeIntervalSince(startedAt)))s (rearme nunca rodou?) — flag órfã, IGNORANDO a guarda e resetando mesmo assim")
+            } else {
+                FrameLogger.shared.logEvent("fullResetAndReconnect: ignorado — reset já em andamento")
+                return
+            }
         }
         isFullResetInProgress = true
+        fullResetStartedAt = Date()
         FrameLogger.shared.logEvent("fullResetAndReconnect: RESET COMPLETO — \(reason). Fechando listeners de mirror (painel vai derrubar a sessão e re-anunciar BLE), zerando estado de sessão e reescaneando em 3s")
         centralManager.stopScan()
         reconnectTimer?.invalidate()
@@ -441,7 +510,6 @@ public final class BLEManager: NSObject, ObservableObject {
         MirrorStreamListener.shared.stop()
         mirrorBridge.disconnect()
         didOfferWifiBridge = false
-        didSendVanHandshake = false
         didAttemptPanelWifiJoin = false
         lastKnownPanelIP = nil
         lastMirrorReconnectAttempt = nil
@@ -454,10 +522,15 @@ public final class BLEManager: NSObject, ObservableObject {
             writeCharacteristic = nil
         }
         state = .disconnected(reason: "reset completo: \(reason)")
-        reconnectTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: false) { [weak self] _ in
+        // Bug B (entrada 31): rearme num timer DEDICADO — o `reconnectTimer`
+        // compartilhado era invalidado/reatribuído por `didDisconnectPeripheral`/
+        // `startScan` antes do clear rodar, deixando `isFullResetInProgress` presa.
+        fullResetRearmTimer?.invalidate()
+        fullResetRearmTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: false) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
                 self.isFullResetInProgress = false
+                self.fullResetStartedAt = nil
                 guard !self.userInitiatedDisconnect else { return }
                 self.startScan()
             }
@@ -474,20 +547,6 @@ public final class BLEManager: NSObject, ObservableObject {
         let info = ECPWifiBridge.APInfo(auth: "WPA2", ssid: config.ssid, pwd: config.password, ip: nil)
         if let apInfoFrame = try? ECPWifiBridge.buildAPInfo(info) {
             send(apInfoFrame)
-        }
-    }
-
-    /// Experimento de telemetria (entrada 30) — ver comentário de `didSendVanHandshake`.
-    /// Payload vazio porque o serializador exato do cmd 49 não foi recuperado da
-    /// decompilação; se o painel exigir payload, a resposta (ou o silêncio) no log já
-    /// é informação nova. Roda depois de `offerWifiBridgeIfNeeded` pra não atrasar a
-    /// ponte de vídeo, que é o caminho crítico.
-    private func sendVanHandshakeIfNeeded() {
-        guard !didSendVanHandshake else { return }
-        didSendVanHandshake = true
-        if let frame = try? ECPFrame.build(command: ECPCommand.vanHandshake, payload: []) {
-            FrameLogger.shared.logEvent("TELEMETRIA: enviando cmd 49 (VAN_HANDSHAKE, payload vazio) — experimento pra destravar push de cmd 50/51")
-            send(frame)
         }
     }
 
@@ -749,15 +808,6 @@ extension BLEManager: CBPeripheralDelegate {
             for frame in frames {
                 FrameLogger.shared.log(direction: .rx, command: frame.command, payload: frame.payload)
                 incomingFrames.send(frame)
-                // Experimento de telemetria (entrada 30): qualquer cmd 50/51/52 recebido
-                // é um MARCO — nunca apareceu em nenhuma captura. Linha destacada com o
-                // hex cru pra facilitar decifrar o layout depois (o parser TLV é palpite).
-                if frame.command == ECPCommand.vanRealtime
-                    || frame.command == ECPCommand.vanNonRealtime
-                    || frame.command == ECPCommand.vanCustomize {
-                    let hex = frame.payload.map { String(format: "%02X", $0) }.joined(separator: " ")
-                    FrameLogger.shared.logEvent("TELEMETRIA: RX cmd \(frame.command) (\(frame.payload.count) bytes): \(hex)")
-                }
                 if frame.command == ECPCommand.connHandshake,
                    let status = ECPHandshake.parseHandshakeStatus(frame.payload) {
                     handshakeStatus = status.status
@@ -767,7 +817,6 @@ extension BLEManager: CBPeripheralDelegate {
                     if status.status == 2 {
                         state = .connected
                         offerWifiBridgeIfNeeded()
-                        sendVanHandshakeIfNeeded()
                     }
                 }
                 if frame.command == ECPCommand.networkInterfaceReport,

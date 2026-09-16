@@ -45,6 +45,12 @@ public final class NavigationManager: NSObject, ObservableObject {
     @Published public private(set) var destinationName: String?
     @Published public private(set) var lastSentInfo: ECPNavigation.NaviInfo?
 
+    /// Horário estimado de CHEGADA (entrada 31, lote B): agora + tempo restante (já com a
+    /// correção de trânsito, quando ligada). "Chego 18:42" responde mais rápido na moto do
+    /// que "faltam 23 min" — é o mostrador que apps de navegação usam como primário.
+    /// Atualizado a cada envio de NaviInfo (tick de 3s); nil fora de navegação.
+    @Published public private(set) var arrivalTime: Date?
+
     /// Coordenada atual (via `lastLocation`) — exposta publicamente pra `MapFrameSource`
     /// centralizar os snapshots de `MKMapSnapshotter` sem precisar de uma cópia própria
     /// do `CLLocationManager` (que já teria que reautorizar/reconfigurar tudo de novo).
@@ -99,6 +105,36 @@ public final class NavigationManager: NSObject, ObservableObject {
     private static let offRouteThresholdMeters: CLLocationDistance = 40
     private static let offRouteStreakNeeded = 2
     private static let rerouteDebounceSeconds: TimeInterval = 12
+
+    // QUEBRA-LOOP de recálculo (entrada 31, logs 12–15/09): 53 recálculos no total, 20
+    // numa única sessão — "FORA DA ROTA" a cada 12–16s pro MESMO destino, porque a rota
+    // que o MKDirections devolve não bate com a rua que o usuário pegou (ele fica >40m
+    // da polyline nova logo depois de adotá-la, e o ciclo recomeça). Os bursts ainda
+    // coincidem com quedas de mirror/BLE nos logs (recálculo compete por rede/CPU com o
+    // vídeo). A quebra: recálculos SEGUIDOS — sem ~30s contínuos DENTRO da rota entre
+    // eles — escalam o cooldown (12→24→48→96s) e alargam o corredor (40→65→90→115m,
+    // teto 120): o app passa a aceitar a rua que o usuário escolheu em vez de brigar
+    // por ela a cada 12s. ~30s dentro da rota zera o escalonamento.
+    private var consecutiveReroutes = 0
+    private var onRouteFixesSinceReroute = 0
+    private static let onRouteFixesToResetLoop = 30 // ~30s a 1 fix/s dentro da rota
+    private static let rerouteDebounceCapSeconds: TimeInterval = 96
+    private static let offRouteThresholdCapMeters: CLLocationDistance = 120
+
+    /// Cooldown efetivo do recálculo: 12s no caso normal; dobra a cada recálculo
+    /// seguido a partir do 2º (24, 48, 96s — teto).
+    private var effectiveRerouteDebounce: TimeInterval {
+        guard consecutiveReroutes >= 2 else { return Self.rerouteDebounceSeconds }
+        let scaled = Self.rerouteDebounceSeconds * pow(2, Double(consecutiveReroutes - 1))
+        return min(Self.rerouteDebounceCapSeconds, scaled)
+    }
+    /// Corredor efetivo: 40m no caso normal; +25m por recálculo seguido a partir do 2º
+    /// (65, 90, 115m — teto 120).
+    private var effectiveOffRouteThreshold: CLLocationDistance {
+        guard consecutiveReroutes >= 2 else { return Self.offRouteThresholdMeters }
+        return min(Self.offRouteThresholdCapMeters,
+                   Self.offRouteThresholdMeters + 25 * Double(consecutiveReroutes - 1))
+    }
 
     // MARK: - Trânsito em tempo real + rota alternativa (entrada 27, pedido do 25º teste:
     // "adicionar itens online como tráfego e tempo estimado com trânsito... um caminho
@@ -182,7 +218,7 @@ public final class NavigationManager: NSObject, ObservableObject {
     }
 
     /// Só ativa o fallback se: (a) há navegação ativa (`state == .navigating`) e (b) o
-    /// mirror já estava capturando de verdade (`MirrorVideoPipeline.shared.isCapturing`)
+    /// mirror já ENTREGOU vídeo de verdade (`MirrorVideoPipeline.shared.hasDeliveredVideo`)
     /// — condição (b) é o que garante que o painel já saiu da tela de QR antes de
     /// tentarmos trocar a fonte de frames; sem isso ligado, não há nada de útil a fazer
     /// aqui (ver ressalva no topo desta seção).
@@ -273,6 +309,25 @@ public final class NavigationManager: NSObject, ObservableObject {
         }
     }
 
+    /// Nome amigável pra uma coordenada escolhida por PIN no mapa (entrada 31, lote B):
+    /// geocodificação reversa via CLGeocoder — "Rua X, 123" em vez de "(-25.43, -49.27)".
+    /// ONLINE como todo o MapKit; sem rede, devolve nil e a UI usa um rótulo genérico.
+    /// Instância local de propósito: CLGeocoder cancela o request anterior se reusado
+    /// em paralelo, e o toque longo pode se repetir antes da resposta.
+    public func placeName(for coordinate: CLLocationCoordinate2D) async -> String? {
+        let location = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
+        guard let placemark = try? await CLGeocoder().reverseGeocodeLocation(location).first else {
+            return nil
+        }
+        if let street = placemark.thoroughfare {
+            if let number = placemark.subThoroughfare {
+                return "\(street), \(number)"
+            }
+            return street
+        }
+        return placemark.name ?? placemark.locality
+    }
+
     /// Busca direta por texto (fallback — usada se o usuário der Enter sem escolher
     /// uma sugestão).
     public func search(query: String, near region: MKCoordinateRegion? = nil) async -> [MKMapItem] {
@@ -321,6 +376,8 @@ public final class NavigationManager: NSObject, ObservableObject {
             currentStepIndex = 0
             cacheRouteCoords(firstRoute)
             offRouteStreak = 0
+            consecutiveReroutes = 0
+            onRouteFixesSinceReroute = 0
             state = .navigating
             // Entrada (25/29): começa a baixar os tiles de mapa real da rota (OSM, com
             // cache em disco — baixa até em background) — ver MapSnapshotCache.swift.
@@ -362,9 +419,13 @@ public final class NavigationManager: NSObject, ObservableObject {
         destinationItem = nil
         routeCoords = []
         offRouteStreak = 0
+        consecutiveReroutes = 0
+        onRouteFixesSinceReroute = 0
         isRerouting = false
         lastRerouteAt = nil
+        arrivalTime = nil
         state = .idle
+        MapSnapshotCache.shared.setPrefetchPaused(false)
         MapSnapshotCache.shared.routeDidChange(nil)
     }
 
@@ -455,9 +516,13 @@ public final class NavigationManager: NSObject, ObservableObject {
         destinationItem = nil
         routeCoords = []
         offRouteStreak = 0
+        consecutiveReroutes = 0
+        onRouteFixesSinceReroute = 0
         isRerouting = false
         lastRerouteAt = nil
+        arrivalTime = nil
         // Libera os tiles de mapa real — chegou, não precisa mais deles na memória.
+        MapSnapshotCache.shared.setPrefetchPaused(false)
         MapSnapshotCache.shared.routeDidChange(nil)
     }
 
@@ -508,18 +573,34 @@ public final class NavigationManager: NSObject, ObservableObject {
     private func checkOffRouteAndMaybeReroute(_ location: CLLocation) {
         guard state == .navigating, !isRerouting, destinationItem != nil else { return }
         guard let dist = distanceFromRoute(location.coordinate) else { return }
-        if dist <= Self.offRouteThresholdMeters {
+        if dist <= effectiveOffRouteThreshold {
             offRouteStreak = 0
+            // Quebra-loop (entrada 31): ~30s contínuos DENTRO da rota depois de um
+            // recálculo = a rota "pegou" — zera o escalonamento.
+            if consecutiveReroutes > 0 {
+                onRouteFixesSinceReroute += 1
+                if onRouteFixesSinceReroute >= Self.onRouteFixesToResetLoop {
+                    FrameLogger.shared.logEvent("NavigationManager: quebra-loop — ~\(Self.onRouteFixesToResetLoop)s dentro da rota após \(consecutiveReroutes) recálculo(s) seguidos; escalonamento zerado (corredor volta a \(Int(Self.offRouteThresholdMeters))m, cooldown a \(Int(Self.rerouteDebounceSeconds))s)")
+                    consecutiveReroutes = 0
+                    onRouteFixesSinceReroute = 0
+                }
+            }
             return
         }
+        onRouteFixesSinceReroute = 0
         offRouteStreak += 1
         guard offRouteStreak >= Self.offRouteStreakNeeded else { return }
-        if let last = lastRerouteAt, Date().timeIntervalSince(last) < Self.rerouteDebounceSeconds {
+        if let last = lastRerouteAt, Date().timeIntervalSince(last) < effectiveRerouteDebounce {
             return
         }
         offRouteStreak = 0
         lastRerouteAt = Date()
-        FrameLogger.shared.logEvent(String(format: "NavigationManager: FORA DA ROTA (%.0fm da polyline, %d fixes seguidos) — recalculando rota pro mesmo destino", dist, Self.offRouteStreakNeeded))
+        consecutiveReroutes += 1
+        let escalation = consecutiveReroutes >= 2
+            ? String(format: " [quebra-loop: %dº seguido — corredor %.0fm, cooldown %.0fs]",
+                     consecutiveReroutes, effectiveOffRouteThreshold, effectiveRerouteDebounce)
+            : ""
+        FrameLogger.shared.logEvent(String(format: "NavigationManager: FORA DA ROTA (%.0fm da polyline, %d fixes seguidos) — recalculando rota pro mesmo destino%@", dist, Self.offRouteStreakNeeded, escalation))
         Task { await self.reroute(from: location) }
     }
 
@@ -532,7 +613,14 @@ public final class NavigationManager: NSObject, ObservableObject {
     private func reroute(from location: CLLocation) async {
         guard let destination = destinationItem, state == .navigating else { return }
         isRerouting = true
-        defer { isRerouting = false }
+        // Entrada 31: pausa o download de tiles OSM enquanto o MKDirections calcula —
+        // nos logs, bursts de recálculo coincidiram com quedas de mirror/BLE (tiles +
+        // recálculo + vídeo disputando a mesma rede/hotspot ao mesmo tempo).
+        MapSnapshotCache.shared.setPrefetchPaused(true)
+        defer {
+            isRerouting = false
+            MapSnapshotCache.shared.setPrefetchPaused(false)
+        }
 
         // VIÉS DE RUMO (entrada 28, 26º teste: "ele sempre me dá o caminho mais próximo
         // e não entende quando eu pego outro caminho"): o MKDirections não aceita rumo
@@ -730,6 +818,7 @@ public final class NavigationManager: NSObject, ObservableObject {
             remainTimeSeconds: Int(timeRemaining)
         )
         lastSentInfo = info
+        arrivalTime = timeRemaining > 0 ? Date().addingTimeInterval(timeRemaining) : nil
         if let frame = try? ECPNavigation.buildFrame(info) {
             bleManager?.send(frame)
         }
@@ -766,6 +855,10 @@ extension NavigationManager: CLLocationManagerDelegate {
     public nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
         Task { @MainActor in
             self.state = .error(error.localizedDescription)
+            // Revisão da entrada 31: sem isto o horário de chegada ficava publicado
+            // stale quando a navegação morre por erro de GPS (caminho que não passa
+            // por stopNavigation/finishArrival).
+            self.arrivalTime = nil
         }
     }
 

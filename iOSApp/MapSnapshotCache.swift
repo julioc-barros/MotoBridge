@@ -4,7 +4,7 @@ import UIKit
 
 /// Entrada (29) — mapa OSM ("Tente implementar o mapa inteiro com OSM para a gente ver
 /// se dá certo"). Substitui o `MKMapSnapshotter` (entrada 25) por composição CPU de
-/// tiles raster OpenStreetMap (tema escuro CARTO), o que muda TRÊS limitações de uma vez:
+/// tiles raster OpenStreetMap (oficial, tema claro), o que muda TRÊS limitações de uma vez:
 ///
 /// 1. **Funciona em BACKGROUND**: o snapshotter renderiza via GPU/Metal e pendurava com
 ///    o app em background (20º teste). Baixar PNG por URLSession + compor com
@@ -21,9 +21,9 @@ import UIKit
 /// O produto final é o MESMO `Tile` de antes (bitmap 800×800 norte-pra-cima, 1600m,
 /// 2 m/px por construção) — o `MapFrameSource` não precisou mudar NADA na composição.
 ///
-/// Fonte dos tiles: CARTO dark_all (base OSM, tema escuro = legível com sol/viseira,
-/// mesmo tema do resto do app; atribuição "© OpenStreetMap © CARTO" desenhada nos dois
-/// modos). Alternativa clara caso o CARTO bloqueie: https://tile.openstreetmap.org/{z}/{x}/{y}.png
+/// Fonte dos tiles (entrada 31): tile OFICIAL OSM, tema claro — o CARTO dark_all passou
+/// a exigir API key ("API key required" estampado nos tiles). Atribuição
+/// "© OpenStreetMap" desenhada nos dois modos.
 @MainActor
 final class MapSnapshotCache {
     static let shared = MapSnapshotCache()
@@ -55,13 +55,19 @@ final class MapSnapshotCache {
     /// upscale desprezível, e cada Tile de 1600m consome só ~9–16 tiles OSM de 256px.
     private static let osmZoom = 16
     /// Compartilhado com o `PanelView` (MKTileOverlay usa o mesmo template).
-    static let tileURLTemplate = "https://basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png"
+    /// Entrada 31: trocado do CARTO dark_all pro tile OFICIAL OSM — o CARTO passou a
+    /// exigir API key e serve os tiles com a marca d'água "API key required" no meio do
+    /// mapa. Tema claro (aceito na decisão); atribuição vira só "© OpenStreetMap".
+    static let tileURLTemplate = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
     /// Teto do cache em disco (~30KB/tile ⇒ ~5000 tiles ≈ uma cidade inteira).
     private static let maxDiskCacheBytes: Int64 = 150 * 1024 * 1024
 
     private static let diskCacheURL: URL = {
+        // "_v2" (entrada 31): as chaves z/x/y são as mesmas do CARTO — sem trocar a
+        // pasta, os tiles ESCUROS antigos seriam reusados no meio do mapa claro novo.
+        // A pasta velha ("osm_tiles") é apagada no init.
         FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("osm_tiles", isDirectory: true)
+            .appendingPathComponent("osm_tiles_v2", isDirectory: true)
     }()
 
     /// UA identificando o app (política de uso dos serviços de tile) + timeout curto
@@ -97,6 +103,12 @@ final class MapSnapshotCache {
     private static let retiredEvictionDistance: CLLocationDistance = tileSpanMeters * 2
     private var lastNearestIndex = 0
     private var buildInFlightIndex: Int?
+    /// Entrada 31: true enquanto um recálculo de rota (MKDirections) está em voo — o
+    /// `NavigationManager` pausa o prefetch pra não disputar a rede/hotspot com o
+    /// recálculo E o vídeo do mirror ao mesmo tempo (bursts de recálculo coincidiram
+    /// com quedas de mirror/BLE nos logs 12–15/09). O build já em voo termina; só o
+    /// PRÓXIMO é segurado. Despausar retoma de onde parou.
+    private var prefetchPaused = false
     /// Invalida builds/retries de rotas antigas.
     private var generation = 0
     private var failureCounts: [Int: Int] = [:]
@@ -105,6 +117,14 @@ final class MapSnapshotCache {
 
     private init() {
         try? FileManager.default.createDirectory(at: Self.diskCacheURL, withIntermediateDirectories: true)
+        // Entrada 31: remove o cache antigo de tiles ESCUROS do CARTO (até 150MB mortos).
+        let legacyDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("osm_tiles", isDirectory: true)
+        if FileManager.default.fileExists(atPath: legacyDir.path) {
+            Task.detached(priority: .utility) {
+                try? FileManager.default.removeItem(at: legacyDir)
+            }
+        }
         // Voltar ao foreground re-tenta tiles que desistiram (rede pode ter voltado).
         // O observer de background foi REMOVIDO: nada mais precisa ser cancelado —
         // download+composição são CPU/rede puros e continuam em background.
@@ -158,6 +178,14 @@ final class MapSnapshotCache {
         prefetchNextIfNeeded()
     }
 
+    /// Entrada 31 — ver comentário de `prefetchPaused`. Idempotente.
+    func setPrefetchPaused(_ paused: Bool) {
+        guard prefetchPaused != paused else { return }
+        prefetchPaused = paused
+        FrameLogger.shared.logEvent("MapSnapshotCache: prefetch de tiles \(paused ? "PAUSADO (recálculo de rota em voo)" : "retomado")")
+        if !paused { prefetchNextIfNeeded() }
+    }
+
     /// Melhores tiles pra compor a posição dada: até 2, do mais distante pro mais
     /// próximo (ordem de desenho — o mais próximo por cima cobre a emenda).
     func bestTiles(for coordinate: CLLocationCoordinate2D) -> [Tile] {
@@ -190,7 +218,7 @@ final class MapSnapshotCache {
     /// UM Tile (800×800) por vez — dentro dele os ~9–16 tiles OSM baixam em paralelo,
     /// mas Tiles são sequenciais pra não pressionar rede/CPU com o mirror rodando.
     private func prefetchNextIfNeeded() {
-        guard buildInFlightIndex == nil, !routeCenters.isEmpty else { return }
+        guard !prefetchPaused, buildInFlightIndex == nil, !routeCenters.isEmpty else { return }
         guard let index = nextMissingIndex() else { return }
         startTileBuild(index: index)
     }
@@ -327,7 +355,9 @@ final class MapSnapshotCache {
         format.scale = 1
         let renderer = UIGraphicsImageRenderer(size: tileSizePoints, format: format)
         let composed = renderer.image { ctx in
-            UIColor(white: 0.12, alpha: 1).setFill()
+            // Fundo claro (entrada 31): combina com o tema claro do tile oficial OSM —
+            // um buraco sem tile aparece como "papel" claro, não um quadrado preto.
+            UIColor(white: 0.93, alpha: 1).setFill()
             ctx.cgContext.fill(CGRect(origin: .zero, size: tileSizePoints))
             for (key, image) in images {
                 let parts = key.split(separator: "_")

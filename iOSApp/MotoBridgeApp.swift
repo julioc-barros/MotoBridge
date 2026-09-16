@@ -23,7 +23,6 @@ struct MotoBridgeApp: App {
     /// um cliente novo a cada conexão.
     @StateObject private var ble: BLEManager
     @StateObject private var navigation: NavigationManager
-    @StateObject private var telemetry: TelemetryStore
     @StateObject private var hotspotConfig: HotspotConfig
 
     init() {
@@ -34,7 +33,6 @@ struct MotoBridgeApp: App {
         let navManager = NavigationManager(bleManager: bleManager)
         _ble = StateObject(wrappedValue: bleManager)
         _navigation = StateObject(wrappedValue: navManager)
-        _telemetry = StateObject(wrappedValue: TelemetryStore(bleManager: bleManager))
         _hotspotConfig = StateObject(wrappedValue: hotspot)
         // Injeta o NavigationManager no fallback de mapa sintético (celular bloqueado) —
         // ver MapFrameSource.swift. Precisa da instância já criada acima.
@@ -46,7 +44,6 @@ struct MotoBridgeApp: App {
             ContentView()
                 .environmentObject(ble)
                 .environmentObject(navigation)
-                .environmentObject(telemetry)
                 .environmentObject(hotspotConfig)
                 .environmentObject(ble.mirrorBridge)
         }

@@ -20,11 +20,21 @@ struct SavedPlace: Identifiable, Codable, Equatable {
     var name: String
     var latitude: Double
     var longitude: Double
+    /// Apelido dado pelo usuário (entrada 31, lote B): "Casa"/"Trabalho" em vez do
+    /// endereço resolvido. OPCIONAL de propósito — decodifica como nil nos favoritos
+    /// já salvos no formato antigo (mesma chave "v1", sem migração).
+    var nickname: String?
+
+    /// Nome exibido na lista: apelido quando houver, senão o endereço original.
+    var displayName: String {
+        if let nickname, !nickname.isEmpty { return nickname }
+        return name
+    }
 
     var mapItem: MKMapItem {
         let coordinate = CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
         let item = MKMapItem(placemark: MKPlacemark(coordinate: coordinate))
-        item.name = name
+        item.name = displayName
         return item
     }
 }
@@ -58,6 +68,23 @@ final class SavedPlacesStore: ObservableObject {
 
     func remove(atOffsets offsets: IndexSet) {
         places.remove(atOffsets: offsets)
+        persist()
+    }
+
+    /// Remoção por id (entrada 31): as linhas agora usam `swipeActions` customizadas
+    /// (apelido + apagar) em vez do `.onDelete` do sistema — e swipe action não recebe
+    /// IndexSet, recebe o elemento.
+    func remove(id: UUID) {
+        places.removeAll { $0.id == id }
+        persist()
+    }
+
+    /// Define/limpa o apelido de um favorito (entrada 31, lote B). String vazia = sem
+    /// apelido (volta a exibir o endereço original).
+    func setNickname(_ nickname: String, for id: UUID) {
+        guard let index = places.firstIndex(where: { $0.id == id }) else { return }
+        let trimmed = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+        places[index].nickname = trimmed.isEmpty ? nil : trimmed
         persist()
     }
 

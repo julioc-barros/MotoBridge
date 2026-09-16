@@ -8,8 +8,8 @@ import MotoBridgeProtocol
 /// sem precisar de Mac/Xcode conectado.
 ///
 /// Pensado pra uma única sessão de teste na moto: liga o app, conecta, deixa rolar
-/// navegação + telemetria, e no fim exporta esse log (aba Debug → ⋯ → Exportar) — é o
-/// que dá pra usar depois, com calma, pra calibrar `NavigationManager`/`TelemetryStore`
+/// a navegação, e no fim exporta esse log (aba Debug → ⋯ → Exportar) — é o
+/// que dá pra usar depois, com calma, pra calibrar o `NavigationManager`
 /// sem precisar de uma segunda ida até a moto.
 @MainActor
 public final class FrameLogger: ObservableObject {
@@ -41,8 +41,10 @@ public final class FrameLogger: ObservableObject {
         public let hex: String
     }
 
-    /// Limite de entradas em memória — uma sessão de teste não deve chegar perto disso;
-    /// se chegar, descarta as mais antigas pra não crescer sem limite ao longo do trajeto.
+    /// Limite de entradas EM MEMÓRIA (lista da aba Debug) — entrada 31: isso agora é SÓ
+    /// da UI. O ARQUIVO da sessão é contínuo, sem cap: os 9 logs de campo de 12–15/09
+    /// vieram truncados em 4098/4100 linhas porque o export era gerado da memória — as
+    /// primeiras horas de sessões longas simplesmente sumiam.
     private let maxEntries = 4000
 
     @Published public private(set) var entries: [Entry] = []
@@ -54,7 +56,30 @@ public final class FrameLogger: ObservableObject {
         return f
     }()
 
-    private init() {}
+    // Log contínuo em arquivo (entrada 31): um arquivo por sessão de app, criado no
+    // init, com append incremental via FileHandle — sem regravar o arquivo inteiro a
+    // cada autosave (o overwrite antigo era O(n) e limitado ao que sobrava na memória).
+    /// Arquivo da sessão atual em Documents (visível no app Arquivos) — completo desde
+    /// a 1ª linha, é o que o botão Exportar compartilha.
+    public private(set) var sessionFileURL: URL?
+    private var fileHandle: FileHandle?
+    /// Linhas formatadas ainda não gravadas — flush a cada `flushEvery` entradas
+    /// (mesma cadência do autosave antigo; ~1 write pequeno a cada poucos segundos).
+    private var pendingLines: [String] = []
+    private let flushEvery = 15
+
+    private init() {
+        guard let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
+        let stamp = ISO8601DateFormatter().string(from: startedAt).replacingOccurrences(of: ":", with: "-")
+        let url = dir.appendingPathComponent("motobridge_log_\(stamp).txt")
+        let header = "MotoBridge — log de frames ECP (contínuo, sem cap)\nSessão iniciada: \(startedAt)\n\n"
+        if FileManager.default.createFile(atPath: url.path, contents: header.data(using: .utf8)),
+           let handle = try? FileHandle(forWritingTo: url) {
+            _ = try? handle.seekToEnd()
+            fileHandle = handle
+            sessionFileURL = url
+        }
+    }
 
     /// Loga um frame ECP já reassemblado/parseado (TX que acabamos de montar, ou RX que
     /// o `ECPFrameAssembler` acabou de fechar).
@@ -123,70 +148,46 @@ public final class FrameLogger: ObservableObject {
         append(Entry(timestamp: Date(), direction: .marker, command: nil, commandName: "-", hex: text))
     }
 
+    /// Limpa só a LISTA da UI — o arquivo contínuo da sessão fica intacto (entrada 31).
     public func clear() {
         entries.removeAll()
     }
 
-    /// Texto pronto pra exportar — uma linha por frame, mais crua/completa que a lista da UI.
-    public var exportText: String {
-        var lines = [
-            "MotoBridge — log de frames ECP",
-            "Sessão iniciada: \(startedAt)",
-            "Exportado: \(Date())",
-            "Total de entradas: \(entries.count)",
-            "",
-        ]
-        for entry in entries {
-            // Corrigido em 2026-09-08: antes caía sempre em "raw" quando `command` era nil,
-            // o que escondia o `commandName` real (ex.: "mirror-bridge") — linhas do
-            // identity-check TCP saíam idênticas a bytes crus da BLE ("TX raw"/"RX raw"),
-            // impossível de distinguir numa análise do log exportado.
-            let cmdPart = entry.command.map { String(format: "cmd=%d(0x%02X) %@", $0, $0, entry.commandName) } ?? entry.commandName
-            lines.append("[\(formatter.string(from: entry.timestamp))] \(entry.direction.rawValue) \(cmdPart): \(entry.hex)")
-        }
-        return lines.joined(separator: "\n")
+    /// Uma linha do log exportado. Corrigido em 2026-09-08: antes caía sempre em "raw"
+    /// quando `command` era nil, escondendo o `commandName` real (ex.: "mirror-bridge").
+    private func formatLine(_ entry: Entry) -> String {
+        let cmdPart = entry.command.map { String(format: "cmd=%d(0x%02X) %@", $0, $0, entry.commandName) } ?? entry.commandName
+        return "[\(formatter.string(from: entry.timestamp))] \(entry.direction.rawValue) \(cmdPart): \(entry.hex)"
     }
 
-    /// Escreve o log atual num arquivo em Documents (visível no app Arquivos, já que
-    /// UIFileSharingEnabled/LSSupportsOpeningDocumentsInPlace estão ligados no
-    /// Info.plist via project.yml) e devolve a URL, pronta pra compartilhar.
+    /// Garante que o arquivo da sessão está completo em disco e devolve a URL dele —
+    /// entrada 31: o export compartilha o ARQUIVO CONTÍNUO (sem cap), não mais um
+    /// snapshot da memória (que truncava sessões longas em ~4000 linhas).
     public func writeToDocuments() -> URL? {
-        guard let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return nil }
-        let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
-        let url = dir.appendingPathComponent("motobridge_log_\(stamp).txt")
-        do {
-            try exportText.write(to: url, atomically: true, encoding: .utf8)
-            return url
-        } catch {
-            return nil
-        }
+        flushPendingLines()
+        return sessionFileURL
     }
-
-    /// A cada quantas entradas regrava o autosave em disco — pensado pra sobreviver a um
-    /// crash/fechamento do app no meio do teste na moto (custa uma ida a pé cara demais
-    /// pra arriscar perder o log todo por isso). Overwrite do mesmo arquivo, não acumula.
-    private let autosaveEvery = 15
-    private var entriesSinceAutosave = 0
 
     private func append(_ entry: Entry) {
         entries.append(entry)
         if entries.count > maxEntries {
             entries.removeFirst(entries.count - maxEntries)
         }
-        entriesSinceAutosave += 1
-        if entriesSinceAutosave >= autosaveEvery {
-            entriesSinceAutosave = 0
-            writeAutosave()
+        pendingLines.append(formatLine(entry))
+        if pendingLines.count >= flushEvery {
+            flushPendingLines()
         }
     }
 
-    /// Sobrescreve sempre o mesmo arquivo (`motobridge_autosave.txt`), diferente de
-    /// `writeToDocuments()` que cria um novo arquivo timestamped por chamada explícita do
-    /// usuário. Silencioso de propósito — não deve interromper o teste se falhar.
-    private func writeAutosave() {
-        guard let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
-        let url = dir.appendingPathComponent("motobridge_autosave.txt")
-        try? exportText.write(to: url, atomically: true, encoding: .utf8)
+    /// Append incremental das linhas pendentes no arquivo da sessão. Silencioso de
+    /// propósito — não deve interromper o teste se o disco falhar.
+    private func flushPendingLines() {
+        guard let fileHandle, !pendingLines.isEmpty else { return }
+        let chunk = pendingLines.joined(separator: "\n") + "\n"
+        pendingLines.removeAll()
+        if let data = chunk.data(using: .utf8) {
+            try? fileHandle.write(contentsOf: data)
+        }
     }
 
     private static func name(for command: UInt8) -> String {

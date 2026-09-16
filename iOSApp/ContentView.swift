@@ -8,7 +8,7 @@ import UIKit
 /// rua se o TestFlight realmente entregou o build novo. Formato: entrada do changelog
 /// (ESTADO_DO_PROJETO.md) + data. ATUALIZAR SEMPRE que subir um lote novo.
 enum AppBuildInfo {
-    static let label = "entrada 30 — 11/09/2026"
+    static let label = "entrada 31 — 16/09/2026"
 }
 
 /// Logo vetorial do MotoBridge (entrada 30): arco de ponte + seta de navegação,
@@ -52,7 +52,6 @@ struct MotoBridgeLogo: View {
 struct ContentView: View {
     @EnvironmentObject private var ble: BLEManager
     @EnvironmentObject private var navigation: NavigationManager
-    @EnvironmentObject private var telemetry: TelemetryStore
 
     /// Modo painel (Fase 1/PanelView): entra SOZINHO quando uma navegação começa (fluxo do
     /// plano: buscar destino → PanelView → ReplayKit captura → painel mostra) e sai com um
@@ -69,9 +68,10 @@ struct ContentView: View {
             NavigationTab(showPanelView: $showPanelView)
                 .tabItem { Label("Navegação", systemImage: "location.north.line") }
 
-            TelemetryTab()
-                .tabItem { Label("Telemetria", systemImage: "speedometer") }
-
+            // Aba Telemetria removida na entrada 31: 27 testes de campo (incluindo o
+            // experimento do cmd 49) provaram que o painel jamais envia telemetria via
+            // BLE — o fluxo real é o inverso (celular→painel). Detalhe no
+            // ESTADO_DO_PROJETO.md.
             DebugTab()
                 .tabItem { Label("Debug", systemImage: "ladybug") }
         }
@@ -209,6 +209,11 @@ private struct NavigationTab: View {
     // Entrada 30: favoritos persistidos (UserDefaults). @StateObject aqui porque só esta
     // aba usa — não precisa poluir o environment do app inteiro.
     @StateObject private var savedPlaces = SavedPlacesStore()
+    // Entrada 31 (lote B): destino via PIN no mapa (toque longo) — ver MapPinPicker.swift.
+    @State private var showMapPicker = false
+    // Entrada 31 (lote B): apelido de favorito — favorito sendo renomeado + texto do alert.
+    @State private var renamingPlace: SavedPlace?
+    @State private var nicknameText: String = ""
 
     var body: some View {
         NavigationView {
@@ -220,6 +225,27 @@ private struct NavigationTab: View {
                 }
             }
             .navigationTitle("Navegação")
+        }
+        .sheet(isPresented: $showMapPicker) {
+            MapPinPicker()
+                // Repasse explícito — mesma ressalva do fullScreenCover da ContentView
+                // (propagação de environmentObject pra sheets tem histórico de falhas).
+                .environmentObject(navigation)
+        }
+        .alert("Apelido do local", isPresented: Binding(
+            get: { renamingPlace != nil },
+            set: { if !$0 { renamingPlace = nil } }
+        )) {
+            TextField("Ex.: Casa, Trabalho…", text: $nicknameText)
+            Button("Salvar") {
+                if let place = renamingPlace {
+                    savedPlaces.setNickname(nicknameText, for: place.id)
+                }
+                renamingPlace = nil
+            }
+            Button("Cancelar", role: .cancel) { renamingPlace = nil }
+        } message: {
+            Text("Deixe vazio pra voltar ao endereço original.")
         }
     }
 
@@ -257,6 +283,17 @@ private struct NavigationTab: View {
                 // Entrada 30: locais salvos — aparecem quando não há sugestões de busca
                 // (busca vazia = tela inicial da aba). Um toque já traça a rota, sem
                 // busca de rede pra resolver o endereço (a coordenada já está salva).
+                // Entrada 31 (lote B): destino via PIN — pra onde a busca por texto não
+                // chega (trilha, portão de trás, "aquela esquina").
+                if navigation.searchSuggestions.isEmpty {
+                    Section {
+                        Button {
+                            showMapPicker = true
+                        } label: {
+                            Label("Escolher destino no mapa", systemImage: "mappin.and.ellipse")
+                        }
+                    }
+                }
                 if navigation.searchSuggestions.isEmpty, !savedPlaces.places.isEmpty {
                     Section("Locais salvos") {
                         ForEach(savedPlaces.places) { place in
@@ -266,11 +303,33 @@ private struct NavigationTab: View {
                                     await navigation.startNavigation(to: place.mapItem)
                                 }
                             } label: {
-                                Label(place.name, systemImage: "star.fill")
+                                VStack(alignment: .leading) {
+                                    Label(place.displayName, systemImage: "star.fill")
+                                    // Com apelido, mostra o endereço original embaixo —
+                                    // senão "Casa" e "Casa da Vó" ficam indistinguíveis.
+                                    if place.nickname != nil {
+                                        Text(place.name)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
                             }
-                        }
-                        .onDelete { offsets in
-                            savedPlaces.remove(atOffsets: offsets)
+                            // Entrada 31: swipe customizado substitui o .onDelete do
+                            // sistema — apelido (esquerda→direita) + apagar.
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                Button(role: .destructive) {
+                                    savedPlaces.remove(id: place.id)
+                                } label: {
+                                    Label("Apagar", systemImage: "trash")
+                                }
+                                Button {
+                                    nicknameText = place.nickname ?? ""
+                                    renamingPlace = place
+                                } label: {
+                                    Label("Apelido", systemImage: "pencil")
+                                }
+                                .tint(.blue)
+                            }
                         }
                     }
                 }
@@ -298,6 +357,23 @@ private struct NavigationTab: View {
                                 Text(suggestion.subtitle).font(.caption).foregroundStyle(.secondary)
                             }
                         }
+                    }
+                    // Entrada 31 (lote B): salvar direto da busca, sem precisar navegar
+                    // até lá primeiro (antes o único caminho era o botão "Salvar
+                    // destino" da navegação ativa). Resolve a sugestão (coordenada) e
+                    // guarda — mesma garantia do fluxo antigo: só salva resolvido.
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        Button {
+                            Task {
+                                if let item = await navigation.resolve(suggestion) {
+                                    savedPlaces.add(name: item.name ?? suggestion.title,
+                                                    coordinate: item.placemark.coordinate)
+                                }
+                            }
+                        } label: {
+                            Label("Salvar", systemImage: "star")
+                        }
+                        .tint(.orange)
                     }
                 }
             }
@@ -363,6 +439,11 @@ private struct NavigationTab: View {
                         Text(info.roadName).font(.subheadline)
                         LabeledContent("Próxima manobra", value: "\(info.crossDestDis) m")
                         LabeledContent("Restante", value: "\(info.remainDis) m")
+                        // Entrada 31 (lote B): horário de chegada — mesmo valor que o
+                        // painel mostra (ver NavigationManager.arrivalTime).
+                        if let arrival = navigation.arrivalTime {
+                            LabeledContent("Chegada", value: arrival.formatted(date: .omitted, time: .shortened))
+                        }
                         LabeledContent("Velocidade", value: "\(info.speedKmh) km/h")
                     }
                     .padding()
@@ -417,32 +498,6 @@ private struct NavigationTab: View {
             // apenas usar") — o aviso técnico segue em NavigationManager.swift.
         }
         .padding()
-    }
-}
-
-// MARK: - Telemetria
-
-private struct TelemetryTab: View {
-    @EnvironmentObject private var telemetry: TelemetryStore
-
-    var body: some View {
-        NavigationView {
-            List {
-                // Disclaimer longo removido na entrada 30 — mas o rótulo "brutos" fica:
-                // o layout dos bytes segue NÃO validado (ver ECPTelemetry.swift).
-                Section("Campos recebidos — valores brutos (\(telemetry.frameCount) frames)") {
-                    if telemetry.rawFields.isEmpty {
-                        Text("Nenhum frame de telemetria recebido ainda.")
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(telemetry.rawFields.sorted(by: { $0.key < $1.key }), id: \.key) { fieldID, value in
-                            LabeledContent(telemetry.label(for: fieldID), value: "\(value)")
-                        }
-                    }
-                }
-            }
-            .navigationTitle("Telemetria")
-        }
     }
 }
 
@@ -556,7 +611,6 @@ private struct ActivityView: UIViewControllerRepresentable {
     return ContentView()
         .environmentObject(ble)
         .environmentObject(NavigationManager(bleManager: ble))
-        .environmentObject(TelemetryStore(bleManager: ble))
         .environmentObject(HotspotConfig())
         .environmentObject(ble.mirrorBridge)
 }
