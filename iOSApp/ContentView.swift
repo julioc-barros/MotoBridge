@@ -8,7 +8,7 @@ import UIKit
 /// rua se o TestFlight realmente entregou o build novo. Formato: entrada do changelog
 /// (ESTADO_DO_PROJETO.md) + data. ATUALIZAR SEMPRE que subir um lote novo.
 enum AppBuildInfo {
-    static let label = "entrada 32 — 23/09/2026"
+    static let label = "entrada 33 — 24/09/2026"
 }
 
 /// Logo vetorial do MotoBridge (entrada 30): arco de ponte + seta de navegação,
@@ -144,10 +144,12 @@ private struct ConnectionTab: View {
                             LabeledContent("WiFi da moto", value: hotspotConfig.panelSSID)
                             LabeledContent("Senha", value: hotspotConfig.panelPassword)
                         }
-                        // NEHotspotConfiguration falha com code 8 no sideload com Apple
-                        // ID grátis — o caminho garantido é o join manual (o iPhone
-                        // reentra sozinho nas próximas vezes, é rede salva).
-                        Text("Se não conectar sozinho: Ajustes → Wi-Fi → entre na rede acima. O app anuncia o IP automaticamente quando o iPhone estiver nela.")
+                        // Entrada 33: a rede do painel é OCULTA — não aparece na lista
+                        // de WiFi (relato do 29º teste). O caminho principal é o join
+                        // automático (NEHotspot com hiddenSSID=true: o iOS pergunta
+                        // "Deseja conectar?" uma vez, igual ao app oficial); o fallback
+                        // manual precisa do "Outra…" porque a rede não é listada.
+                        Text("A rede da moto é oculta — não aparece na lista de WiFi. Aceite o aviso \"Deseja conectar?\" quando aparecer. Fallback manual: Ajustes → Wi-Fi → Outra… → digite nome e senha da rede da moto (WPA2; aparecem aqui após a 1ª conexão). O app anuncia o IP automaticamente quando o iPhone estiver nela.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     } else {

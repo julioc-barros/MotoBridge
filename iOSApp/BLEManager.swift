@@ -84,6 +84,12 @@ public final class BLEManager: NSObject, ObservableObject {
     /// status=1 (o painel manda esse status repetidamente enquanto espera o celular
     /// entrar no AP dele) — uma tentativa por sessão de conexão.
     private var didAttemptPanelWifiJoin = false
+    /// Entrada 33 (achado da revisão): ssid/pwd da última tentativa de join. Se chegar
+    /// credencial DIFERENTE (ex.: status 1 traz senha nova depois de uma tentativa com
+    /// a credencial salva obsoleta no status -1, ou depois de um "Não conectar" do
+    /// usuário), a flag acima é ignorada e tenta de novo — senão a credencial fresca
+    /// viraria no-op pela sessão inteira.
+    private var lastAttemptedPanelJoin: (ssid: String, pwd: String)?
     /// Modo "rede da moto" (entrada 32): evita reanunciar o IP do celular (cmd 82 com
     /// campo `"ip"`) a cada resposta de keepalive depois que o anúncio já saiu nesta
     /// sessão de conexão. Só é setada quando o envio realmente acontece (se o en0 ainda
@@ -414,6 +420,7 @@ public final class BLEManager: NSObject, ObservableObject {
         handshakeTimerSource = nil
         didOfferWifiBridge = false
         didAttemptPanelWifiJoin = false
+        lastAttemptedPanelJoin = nil
         didOfferMotoNetBridge = false
         didLogAwaitingMotoNetIP = false
         lastAnnouncedMotoNetIP = nil
@@ -539,6 +546,7 @@ public final class BLEManager: NSObject, ObservableObject {
         mirrorBridge.disconnect()
         didOfferWifiBridge = false
         didAttemptPanelWifiJoin = false
+        lastAttemptedPanelJoin = nil
         didOfferMotoNetBridge = false
         didLogAwaitingMotoNetIP = false
         lastAnnouncedMotoNetIP = nil
@@ -665,16 +673,49 @@ public final class BLEManager: NSObject, ObservableObject {
     /// entrar nesse AP, o celular nunca tem rota de rede até o IP que o painel reporta
     /// no cmd 83, e o "identity check" TCP na porta 10930 falha silenciosamente sempre.
     /// Ver ECPHandshake.swift (`CarNetDeviceInfo`) e ESTADO_DO_PROJETO.md.
-    private func joinPanelWifiIfNeeded(_ info: ECPHandshake.CarNetDeviceInfo) {
+    /// Entrada 33: assinatura mudou de `CarNetDeviceInfo` pra `(ssid:pwd:)` — agora
+    /// também é chamada no status -1 com as credenciais SALVAS de sessão anterior
+    /// (`HotspotConfig.panelSSID/panelPassword`), sem esperar o painel reofertar o AP.
+    private func joinPanelWifiIfNeeded(ssid: String, pwd: String) {
         // Entrada 32: só no modo rede da moto — no modo hotspot o WiFi do iPhone está
         // em modo AP (hospedando o Hotspot Pessoal); entrar no AP do painel derrubaria
         // o próprio hotspot que o painel deveria usar.
         guard hotspotConfig?.bridgeMode == .motoNet else { return }
-        guard !didAttemptPanelWifiJoin else { return }
+        guard !ssid.isEmpty, !pwd.isEmpty else { return }
+        if didAttemptPanelWifiJoin {
+            // Mesmas credenciais da última tentativa → no-op (inclui o caso code 7,
+            // "Não conectar": não re-perguntar a cada poll). Credenciais NOVAS (ex.:
+            // painel trocou a senha e o status 1 trouxe a fresca) → remove a config
+            // antiga do iOS (senha obsoleta persistida) e tenta de novo.
+            guard ssid != lastAttemptedPanelJoin?.ssid || pwd != lastAttemptedPanelJoin?.pwd else { return }
+            // Remove pela última tentada (cobre troca de SSID, não só de senha); se
+            // igual à nova, dá no mesmo.
+            NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: lastAttemptedPanelJoin?.ssid ?? ssid)
+            FrameLogger.shared.logEvent("credenciais do AP do painel mudaram — removendo config antiga e tentando de novo")
+        }
         didAttemptPanelWifiJoin = true
-        FrameLogger.shared.logEvent("tentando entrar no AP do painel: ssid=\(info.ssid)")
-        let configuration = NEHotspotConfiguration(ssid: info.ssid, passphrase: info.pwd, isWEP: false)
+        lastAttemptedPanelJoin = (ssid, pwd)
+        // Diagnóstico (entrada 33): SSIDs que o iOS já tem configurados via NEHotspot.
+        // Se o usuário já aceitou o prompt numa sessão anterior, o SSID aparece aqui e
+        // o apply abaixo é silencioso (sem novo prompt) — é assim que o app oficial
+        // "pergunta uma vez e depois conecta sozinho".
+        NEHotspotConfigurationManager.shared.getConfiguredSSIDs { ssids in
+            Task { @MainActor in
+                FrameLogger.shared.logEvent("NEHotspot: SSIDs já configurados: \(ssids.isEmpty ? "(nenhum)" : ssids.joined(separator: ", "))")
+            }
+        }
+        FrameLogger.shared.logEvent("tentando entrar no AP do painel: ssid=\(ssid) (rede oculta, hidden=true)")
+        let configuration = NEHotspotConfiguration(ssid: ssid, passphrase: pwd, isWEP: false)
         configuration.joinOnce = false
+        // Entrada 33: o AP do painel é REDE OCULTA — não aparece na lista de WiFi do
+        // iPhone (relato do 29º teste). Sem esta flag o iOS procura o SSID só no scan
+        // público (beacon), não acha e falha; com ela faz probe dirigido pelo nome.
+        // O prompt do sistema "Deseja conectar-se à rede Wi-Fi ...?" é o consent do
+        // próprio NEHotspotConfiguration — a mesma UX do app oficial descrita pelo
+        // usuário ("me pergunta se desejo conectar e já conecta sozinho").
+        // (Revisão da entrada 33: a propriedade chama `hidden` — `hiddenSSID` é o
+        // nome do análogo Android e não compila.)
+        configuration.hidden = true
         NEHotspotConfigurationManager.shared.apply(configuration) { [weak self] error in
             Task { @MainActor in
                 if let error {
@@ -684,12 +725,29 @@ public final class BLEManager: NSObject, ObservableObject {
                     // 7º teste; com isso no log, futuras tentativas não dependem de reproduzir e
                     // debugar de novo se o erro mudar (ex.: pra "invalid" após a 2ª entitlement).
                     let nsError = error as NSError
-                    FrameLogger.shared.logEvent("FALHA ao entrar no AP do painel (\(info.ssid)): \(error.localizedDescription) [domain=\(nsError.domain) code=\(nsError.code)]")
-                    // Deixa tentar de novo no próximo cmd80 com status=1, já que essa
-                    // tentativa não teve sucesso.
+                    // Entrada 33 — triagem por código (só no NEHotspotConfigurationErrorDomain):
+                    // 13 (alreadyAssociated) = o iPhone JÁ está nesse AP → é sucesso na
+                    // prática; sem isso entraria em loop de retry a cada cmd 80.
+                    let isHotspotDomain = nsError.domain == NEHotspotConfigurationErrorDomain
+                    if isHotspotDomain, nsError.code == 13 {
+                        FrameLogger.shared.logEvent("já estava no AP do painel (\(ssid)) — alreadyAssociated (code 13)")
+                        self?.offerMotoNetBridgeIfNeeded()
+                        return
+                    }
+                    FrameLogger.shared.logEvent("FALHA ao entrar no AP do painel (\(ssid)): \(error.localizedDescription) [domain=\(nsError.domain) code=\(nsError.code)]")
+                    // 7 (userDenied) = usuário tocou "Não conectar" no prompt → NÃO
+                    // reseta a flag (senão o prompt voltaria a cada ~3s, no ritmo do
+                    // polling do cmd 80). Fica pro fallback manual nesta sessão.
+                    if isHotspotDomain, nsError.code == 7 { return }
+                    // Demais erros (ex.: 8 internal): deixa tentar de novo no próximo
+                    // cmd 80, já que essa tentativa não teve sucesso.
                     self?.didAttemptPanelWifiJoin = false
                 } else {
-                    FrameLogger.shared.logEvent("entrou (ou já estava) no AP do painel: \(info.ssid)")
+                    FrameLogger.shared.logEvent("entrou (ou já estava) no AP do painel: \(ssid)")
+                    // Entrada 33: o DHCP no AP novo pode demorar uns segundos — chama já
+                    // (se o en0 ainda não tem IP, só loga "aguardando"; o próximo cmd 80
+                    // do polling reanuncia sozinho quando o IP aparecer).
+                    self?.offerMotoNetBridgeIfNeeded()
                 }
             }
         }
@@ -921,6 +979,15 @@ extension BLEManager: CBPeripheralDelegate {
                 if frame.command == ECPCommand.connHandshake,
                    let status = ECPHandshake.parseHandshakeStatus(frame.payload) {
                     handshakeStatus = status.status
+                    if status.status == -1, let config = hotspotConfig,
+                       config.bridgeMode == .motoNet, config.hasPanelNetwork {
+                        // Entrada 33: com credenciais salvas de sessão anterior, tenta
+                        // entrar no AP do painel já no status -1 (pendente) — não espera
+                        // o painel reofertar o AP via status 1. No 29º teste o painel
+                        // ficou preso no hotspot lembrado e o status 1 nunca veio; se o
+                        // iOS já tem a config aceita, o apply é silencioso e instantâneo.
+                        joinPanelWifiIfNeeded(ssid: config.panelSSID, pwd: config.panelPassword)
+                    }
                     if status.status == 1, let carNetInfo = status.carNetDeviceInfo {
                         // Entrada 32: guarda as credenciais do AP do painel (sessão +
                         // persistido pra dica de conexão manual na UI) e, no modo rede
@@ -929,7 +996,7 @@ extension BLEManager: CBPeripheralDelegate {
                         // conexão na 10930 que leva o painel ao status 2).
                         lastCarNetInfo = carNetInfo
                         hotspotConfig?.rememberPanelNetwork(ssid: carNetInfo.ssid, password: carNetInfo.pwd)
-                        joinPanelWifiIfNeeded(carNetInfo)
+                        joinPanelWifiIfNeeded(ssid: carNetInfo.ssid, pwd: carNetInfo.pwd)
                         offerMotoNetBridgeIfNeeded()
                     }
                     if status.status == 2 {
