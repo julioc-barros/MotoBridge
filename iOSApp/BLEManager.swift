@@ -84,6 +84,28 @@ public final class BLEManager: NSObject, ObservableObject {
     /// status=1 (o painel manda esse status repetidamente enquanto espera o celular
     /// entrar no AP dele) — uma tentativa por sessão de conexão.
     private var didAttemptPanelWifiJoin = false
+    /// Modo "rede da moto" (entrada 32): evita reanunciar o IP do celular (cmd 82 com
+    /// campo `"ip"`) a cada resposta de keepalive depois que o anúncio já saiu nesta
+    /// sessão de conexão. Só é setada quando o envio realmente acontece (se o en0 ainda
+    /// não tem IP — usuário não entrou no AP do painel — fica false e tenta de novo no
+    /// próximo cmd 80).
+    private var didOfferMotoNetBridge = false
+    /// Últimas credenciais do AP do painel vistas no cmd 80 status==1 NESTA sessão de
+    /// conexão — o `offerMotoNetBridgeIfNeeded` devolve exatamente esse ssid/pwd/auth no
+    /// cmd 82 (o painel valida que estamos falando da rede DELE).
+    private var lastCarNetInfo: ECPHandshake.CarNetDeviceInfo?
+    /// Fallback do identity-check no modo rede da moto: se ~2.5s depois do cmd 82 o
+    /// painel não mandar o cmd 83 (com o IP dele), chuta o gateway da faixa do celular
+    /// (último octeto → .1 — no AP do painel o gateway É o painel, historicamente
+    /// 192.168.13.1). Cancelado assim que o cmd 83 chegar.
+    private var motoNetIdentityFallbackTimer: Timer?
+    /// Evita logar "aguardando IP no en0" a cada keepalive enquanto o usuário ainda não
+    /// entrou na rede do painel — loga uma vez por sessão de conexão.
+    private var didLogAwaitingMotoNetIP = false
+    /// IP do celular anunciado no último cmd 82 do modo rede da moto — se o IP do en0
+    /// mudar depois (ex.: 1º envio saiu com o IP do WiFi de casa e o usuário só então
+    /// entrou no AP do painel), o anúncio é refeito com o IP novo.
+    private var lastAnnouncedMotoNetIP: String?
 
     /// true só quando o usuário aperta "Desconectar" de propósito — diferencia isso de
     /// uma queda inesperada (Bug B, ver ESTADO_DO_PROJETO.md seção 7.8) pra saber se deve
@@ -392,6 +414,12 @@ public final class BLEManager: NSObject, ObservableObject {
         handshakeTimerSource = nil
         didOfferWifiBridge = false
         didAttemptPanelWifiJoin = false
+        didOfferMotoNetBridge = false
+        didLogAwaitingMotoNetIP = false
+        lastAnnouncedMotoNetIP = nil
+        lastCarNetInfo = nil
+        motoNetIdentityFallbackTimer?.invalidate()
+        motoNetIdentityFallbackTimer = nil
         lastKnownPanelIP = nil
         lastMirrorReconnectAttempt = nil
         handshakeTickCount = 0
@@ -511,6 +539,12 @@ public final class BLEManager: NSObject, ObservableObject {
         mirrorBridge.disconnect()
         didOfferWifiBridge = false
         didAttemptPanelWifiJoin = false
+        didOfferMotoNetBridge = false
+        didLogAwaitingMotoNetIP = false
+        lastAnnouncedMotoNetIP = nil
+        lastCarNetInfo = nil
+        motoNetIdentityFallbackTimer?.invalidate()
+        motoNetIdentityFallbackTimer = nil
         lastKnownPanelIP = nil
         lastMirrorReconnectAttempt = nil
         lastLightMirrorRecoveryAt = nil
@@ -537,16 +571,88 @@ public final class BLEManager: NSObject, ObservableObject {
         }
     }
 
-    /// Manda cmd 82 (`ECPWifiBridge.buildAPInfo`) com as credenciais do Hotspot Pessoal
-    /// assim que o handshake BLE fecha (status 2) — uma vez por conexão. O painel deve
-    /// responder com cmd 83 (`networkInterfaceReport`), tratado em `didUpdateValueFor`,
-    /// que dispara a conexão do `mirrorBridge` na porta 10930.
+    /// Modo HOTSPOT (fluxo antigo, entradas 28–31): manda cmd 82 com as credenciais do
+    /// Hotspot Pessoal assim que o handshake BLE fecha (status 2) — uma vez por conexão.
+    /// O painel deve responder com cmd 83 (`networkInterfaceReport`), tratado em
+    /// `didUpdateValueFor`, que dispara a conexão do `mirrorBridge` na porta 10930.
+    /// Entrada 32: só roda quando `bridgeMode == .hotspot` — no modo padrão (rede da
+    /// moto) quem cuida do cmd 82 é `offerMotoNetBridgeIfNeeded`.
     private func offerWifiBridgeIfNeeded() {
+        guard hotspotConfig?.bridgeMode == .hotspot else { return }
         guard !didOfferWifiBridge, let config = hotspotConfig, config.isConfigured else { return }
         didOfferWifiBridge = true
         let info = ECPWifiBridge.APInfo(auth: "WPA2", ssid: config.ssid, pwd: config.password, ip: nil)
         if let apInfoFrame = try? ECPWifiBridge.buildAPInfo(info) {
             send(apInfoFrame)
+        }
+    }
+
+    /// Modo REDE DA MOTO (entrada 32, padrão) — réplica do fluxo "connectByAp" do app
+    /// oficial (`WifiNetworkOwner.tryConnectToServer`, achado na análise do APK): o
+    /// CELULAR entra no AP do painel (`AP630_BDB5`/`88888888`, anunciado no cmd 80
+    /// status==1) e então anuncia o próprio IP nessa rede via cmd 82 (campo `"ip"` do
+    /// `buildAPInfo` — o app oficial manda exatamente isso, capturado como
+    /// `"ip":"192.168.49.1"`). Com o IP em mãos o painel sabe onde estão os servidores
+    /// TCP do celular (10920/21/22) e conecta de volta.
+    ///
+    /// Por que isso resolve a queda crônica: a rede do painel não depende de internet —
+    /// diferente do Hotspot Pessoal, que o iOS derruba sozinho sem rede celular (NWError
+    /// 49 "Can't assign requested address" nos logs de 12–15/09 e 17–23/09, entrada 57).
+    ///
+    /// Chamado a cada cmd 80 (status 1 ou 2): enquanto o en0 não tiver IP (usuário ainda
+    /// fora do AP do painel — NEHotspot falha com code 8 no sideload grátis, então o
+    /// join costuma ser manual em Ajustes), não seta a flag e tenta de novo no próximo
+    /// tick. Falso positivo (celular no WiFi de casa) é inofensivo: o painel não alcança
+    /// o IP anunciado e continua em status 1; quando o usuário trocar pro AP do painel o
+    /// IP do en0 muda, mas aí a sessão BLE continua a mesma — por isso o reanúncio também
+    /// acontece se o IP mudar depois do primeiro envio (ver `lastAnnouncedMotoNetIP`).
+    private func offerMotoNetBridgeIfNeeded() {
+        guard hotspotConfig?.bridgeMode == .motoNet else { return }
+        guard let phoneIP = NetworkDiagnostics.currentWiFiIPv4() else {
+            if !didLogAwaitingMotoNetIP {
+                didLogAwaitingMotoNetIP = true
+                let hint = lastCarNetInfo?.ssid ?? hotspotConfig?.panelSSID ?? "AP do painel"
+                FrameLogger.shared.logEvent("rede da moto: aguardando IP no en0 — conecte o iPhone no WiFi \"\(hint)\" (Ajustes → Wi-Fi) se o join automático falhar; vou reanunciar sozinho quando o IP aparecer")
+            }
+            return
+        }
+        // Reanuncia se ainda não anunciou nesta sessão OU se o IP mudou (ex.: primeiro
+        // envio saiu com o IP do WiFi de casa e o usuário só depois entrou no AP do
+        // painel — sem isso o painel ficaria com um IP inalcançável pra sempre).
+        guard !didOfferMotoNetBridge || phoneIP != lastAnnouncedMotoNetIP else { return }
+        let ssid = lastCarNetInfo?.ssid ?? hotspotConfig?.panelSSID ?? ""
+        let pwd = lastCarNetInfo?.pwd ?? hotspotConfig?.panelPassword ?? ""
+        let auth = lastCarNetInfo?.auth ?? "WPA2"
+        let info = ECPWifiBridge.APInfo(auth: auth, ssid: ssid, pwd: pwd, ip: phoneIP)
+        // Flags só DEPOIS do build dar certo (achado da revisão independente): se o
+        // frame falhar, nada foi anunciado — deixa tentar de novo no próximo cmd 80.
+        guard let apInfoFrame = try? ECPWifiBridge.buildAPInfo(info) else {
+            FrameLogger.shared.logEvent("rede da moto: buildAPInfo falhou — cmd 82 NÃO enviado (tenta de novo no próximo cmd 80)")
+            return
+        }
+        didOfferMotoNetBridge = true
+        lastAnnouncedMotoNetIP = phoneIP
+        FrameLogger.shared.logEvent("rede da moto: anunciando IP do celular \(phoneIP) via cmd 82 (ssid=\(ssid.isEmpty ? "(desconhecido)" : ssid))")
+        // Abre os servidores TCP ANTES do anúncio: o painel pode conectar de volta
+        // imediatamente ao processar o cmd 82.
+        MirrorStreamListener.shared.start()
+        send(apInfoFrame)
+        // Fallback do identity-check: o fluxo canônico é o painel responder com cmd 83
+        // (IP dele) e aí conectamos na 10930. Se em 2.5s não vier, chuta o gateway da
+        // faixa do celular (no AP do painel, o gateway É o painel — historicamente
+        // 192.168.13.1).
+        motoNetIdentityFallbackTimer?.invalidate()
+        motoNetIdentityFallbackTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                guard self.lastKnownPanelIP == nil else { return } // cmd 83 já chegou
+                var octets = phoneIP.split(separator: ".").map(String.init)
+                guard octets.count == 4 else { return }
+                octets[3] = "1"
+                let guessedIP = octets.joined(separator: ".")
+                FrameLogger.shared.logEvent("rede da moto: cmd 83 não chegou em 2.5s — tentando identity-check no gateway presumido \(guessedIP):10930")
+                self.mirrorBridge.connect(toPanelIP: guessedIP)
+            }
         }
     }
 
@@ -560,6 +666,10 @@ public final class BLEManager: NSObject, ObservableObject {
     /// no cmd 83, e o "identity check" TCP na porta 10930 falha silenciosamente sempre.
     /// Ver ECPHandshake.swift (`CarNetDeviceInfo`) e ESTADO_DO_PROJETO.md.
     private func joinPanelWifiIfNeeded(_ info: ECPHandshake.CarNetDeviceInfo) {
+        // Entrada 32: só no modo rede da moto — no modo hotspot o WiFi do iPhone está
+        // em modo AP (hospedando o Hotspot Pessoal); entrar no AP do painel derrubaria
+        // o próprio hotspot que o painel deveria usar.
+        guard hotspotConfig?.bridgeMode == .motoNet else { return }
         guard !didAttemptPanelWifiJoin else { return }
         didAttemptPanelWifiJoin = true
         FrameLogger.shared.logEvent("tentando entrar no AP do painel: ssid=\(info.ssid)")
@@ -812,11 +922,20 @@ extension BLEManager: CBPeripheralDelegate {
                    let status = ECPHandshake.parseHandshakeStatus(frame.payload) {
                     handshakeStatus = status.status
                     if status.status == 1, let carNetInfo = status.carNetDeviceInfo {
+                        // Entrada 32: guarda as credenciais do AP do painel (sessão +
+                        // persistido pra dica de conexão manual na UI) e, no modo rede
+                        // da moto, já tenta anunciar o IP do celular — não espera o
+                        // status 2: o app oficial fecha a ponte ANTES (é a própria
+                        // conexão na 10930 que leva o painel ao status 2).
+                        lastCarNetInfo = carNetInfo
+                        hotspotConfig?.rememberPanelNetwork(ssid: carNetInfo.ssid, password: carNetInfo.pwd)
                         joinPanelWifiIfNeeded(carNetInfo)
+                        offerMotoNetBridgeIfNeeded()
                     }
                     if status.status == 2 {
                         state = .connected
-                        offerWifiBridgeIfNeeded()
+                        offerWifiBridgeIfNeeded()      // modo hotspot (fluxo antigo)
+                        offerMotoNetBridgeIfNeeded()   // modo rede da moto (reanúncio se IP mudou / status pulou o 1)
                     }
                 }
                 if frame.command == ECPCommand.networkInterfaceReport,
@@ -826,6 +945,10 @@ extension BLEManager: CBPeripheralDelegate {
                     // `reconnectMirrorBridge()` recuperar uma queda de mirror sem esperar
                     // um novo cmd 83 do painel.
                     lastKnownPanelIP = ip
+                    // Entrada 32: o cmd 83 chegou — cancela o fallback de "chutar o
+                    // gateway" do modo rede da moto (fluxo canônico venceu).
+                    motoNetIdentityFallbackTimer?.invalidate()
+                    motoNetIdentityFallbackTimer = nil
                     // Abre 10920/10921/10922 ANTES do identity check terminar — ver
                     // MirrorStreamListener.swift e ESTADO_DO_PROJETO.md seção 7.2.
                     MirrorStreamListener.shared.start()

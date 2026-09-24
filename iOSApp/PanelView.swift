@@ -60,9 +60,11 @@ struct PanelView: View {
     ///
     /// REDESIGN entrada 31 (lote C, "estilo CarPlay"): a sidebar fixa de 230pt virou
     /// cartões flutuantes SOBRE o mapa em tela cheia — banner de manobra no topo-esquerdo,
-    /// barra de chegada embaixo-esquerdo, velocidade embaixo-direito. O mapa ganha os
-    /// 1024×480 inteiros (antes só 794), e todas as fontes SUBIRAM (lote B, "fontes
-    /// maiores": manobra 64→76, distância 44→58, instrução 20→26, velocidade 40→54).
+    /// barra de chegada embaixo-esquerdo. O mapa ganha os 1024×480 inteiros (antes só
+    /// 794), e todas as fontes SUBIRAM (lote B, "fontes maiores": manobra 64→76,
+    /// distância 44→58, instrução 20→26). Cartão de velocidade REMOVIDO na entrada 32
+    /// (pedido: "a moto já mostra embaixo" — o painel tem velocímetro próprio abaixo do
+    /// espelhamento, mesmo motivo da remoção do relógio na entrada 28+).
     private var panelCanvas: some View {
         ZStack {
             PanelMapView(
@@ -81,7 +83,6 @@ struct PanelView: View {
                     HStack(alignment: .bottom) {
                         arrivalBar(info: info)
                         Spacer()
-                        speedCard(info: info)
                     }
                 }
                 .padding(16)
@@ -94,10 +95,10 @@ struct PanelView: View {
             }
         }
         .background(Color.black)
-        // Relógio da entrada 28 REMOVIDO (feedback: o painel da moto já mostra
-        // relógio/velocidade/conexão abaixo do espelhamento). Atribuição OSM
-        // (entrada 29) — obrigatória pela licença dos tiles. Topo-direito desde a
-        // entrada 31 (o canto de baixo agora tem o cartão de velocidade).
+        // Relógio da entrada 28 e cartão de velocidade da entrada 31 REMOVIDOS
+        // (feedback: o painel da moto já mostra relógio/velocidade/conexão abaixo do
+        // espelhamento). Atribuição OSM (entrada 29) — obrigatória pela licença dos
+        // tiles, no topo-direito.
         .overlay(alignment: .topTrailing) {
             Text("© OpenStreetMap")
                 .font(.system(size: 10))
@@ -172,20 +173,8 @@ struct PanelView: View {
         }
     }
 
-    /// Velocidade atual (embaixo-direito), estilo mostrador.
-    private func speedCard(info: ECPNavigation.NaviInfo) -> some View {
-        VStack(spacing: 0) {
-            Text("\(info.speedKmh)")
-                .font(.system(size: 54, weight: .heavy, design: .rounded))
-                .foregroundStyle(.white)
-            Text("km/h")
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(.gray)
-        }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 8)
-        .background(Self.cardBackground)
-    }
+    // Cartão de velocidade (embaixo-direito) removido na entrada 32 — a moto já mostra
+    // a velocidade no próprio painel, abaixo da área de espelhamento.
 
     /// Horário de chegada como relógio ("18:42") — lote B. Usa o `arrivalTime` publicado
     /// (já com correção de trânsito); fallback pro cálculo local se ainda for nil.

@@ -76,8 +76,11 @@ public final class NetworkDiagnostics {
     }
 
     /// Lê o IPv4 da interface `en0` (WiFi no iPhone) via `getifaddrs()` — não exige
-    /// nenhuma entitlement, diferente de ler o SSID.
-    private static func currentWiFiIPv4() -> String? {
+    /// nenhuma entitlement, diferente de ler o SSID. Público desde a entrada 32: o
+    /// `BLEManager` usa isso no modo "rede da moto" pra descobrir o IP do celular no
+    /// AP do painel e anunciá-lo no cmd 82 (campo `"ip"` — é assim que o app oficial
+    /// diz ao painel onde está o servidor TCP do celular).
+    public static func currentWiFiIPv4() -> String? {
         var address: String?
         var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&ifaddrPtr) == 0, let firstAddr = ifaddrPtr else { return nil }

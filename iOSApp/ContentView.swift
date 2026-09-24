@@ -8,7 +8,7 @@ import UIKit
 /// rua se o TestFlight realmente entregou o build novo. Formato: entrada do changelog
 /// (ESTADO_DO_PROJETO.md) + data. ATUALIZAR SEMPRE que subir um lote novo.
 enum AppBuildInfo {
-    static let label = "entrada 31 — 16/09/2026"
+    static let label = "entrada 32 — 23/09/2026"
 }
 
 /// Logo vetorial do MotoBridge (entrada 30): arco de ponte + seta de navegação,
@@ -130,13 +130,33 @@ private struct ConnectionTab: View {
                     }
                 }
                 Section("Ponte WiFi (mirror)") {
-                    TextField("SSID do Hotspot Pessoal", text: $hotspotConfig.ssid)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    SecureField("Senha do Hotspot Pessoal", text: $hotspotConfig.password)
+                    // Entrada 32: modo padrão agora é "Rede da moto" — o celular entra
+                    // no AP do painel (não depende de internet, diferente do Hotspot
+                    // Pessoal, que o iOS derruba sozinho sem rede celular).
+                    Picker("Modo", selection: $hotspotConfig.bridgeMode) {
+                        ForEach(WifiBridgeMode.allCases) { mode in
+                            Text(mode.label).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    if hotspotConfig.bridgeMode == .motoNet {
+                        if hotspotConfig.hasPanelNetwork {
+                            LabeledContent("WiFi da moto", value: hotspotConfig.panelSSID)
+                            LabeledContent("Senha", value: hotspotConfig.panelPassword)
+                        }
+                        // NEHotspotConfiguration falha com code 8 no sideload com Apple
+                        // ID grátis — o caminho garantido é o join manual (o iPhone
+                        // reentra sozinho nas próximas vezes, é rede salva).
+                        Text("Se não conectar sozinho: Ajustes → Wi-Fi → entre na rede acima. O app anuncia o IP automaticamente quando o iPhone estiver nela.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        TextField("SSID do Hotspot Pessoal", text: $hotspotConfig.ssid)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        SecureField("Senha do Hotspot Pessoal", text: $hotspotConfig.password)
+                    }
                     LabeledContent("Ponte mirror", value: describe(mirrorBridge.status))
-                    // Texto explicativo do hotspot removido na entrada 30 (pedido: "quero
-                    // apenas usar") — o racional completo segue em ESTADO_DO_PROJETO.md 7.1.
                 }
                 Section {
                     Button(action: { ble.startScan() }) {

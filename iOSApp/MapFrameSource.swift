@@ -17,7 +17,7 @@ import MotoBridgeProtocol
 /// (CPU-only, sem Metal em NENHUM ponto do caminho sintético — ver também o path CPU de
 /// `MirrorVideoPipeline.feedSyntheticFrame`): tiles OSM (ou fundo claro sem tile) + polyline da rota (projeção
 /// equiretangular local, course-up) + marcador de posição + sidebar com manobra/
-/// distância/via/ETA/velocidade — o mesmo conteúdo do `PanelView`, redesenhado sem UIKit
+/// distância/via/ETA — o mesmo conteúdo do `PanelView`, redesenhado sem UIKit
 /// de tela. O risco restante da Fase 2 (o VTCompressionSession de hardware codificar em
 /// background) fica instrumentado no pipeline — o 22º teste é o spike.
 ///
@@ -608,9 +608,12 @@ final class MapFrameSource {
     }
 
     /// Sidebar com o MESMO conteúdo dos cartões do `PanelView` (manobra, distância, via,
-    /// restante/chegada, velocidade) — desenhada à mão porque aqui não tem SwiftUI.
-    /// Entrada 31: fontes MAIORES (lote B — distância 44→50, via 20→24, stats 22→26,
-    /// velocidade 40→46) e "chegada" agora é HORÁRIO ("18:42", verde), não duração.
+    /// restante/chegada) — desenhada à mão porque aqui não tem SwiftUI.
+    /// Entrada 31: fontes MAIORES (lote B — distância 44→50, via 20→24, stats 22→26)
+    /// e "chegada" agora é HORÁRIO ("18:42", verde), não duração.
+    /// Entrada 32: velocidade REMOVIDA (pedido: "a moto já mostra embaixo" — o painel
+    /// tem velocímetro próprio abaixo do espelhamento); o bloco de stats desceu pra
+    /// ocupar o rodapé que era dela.
     /// O modo bloqueado mantém o layout de sidebar (não os cartões flutuantes do
     /// PanelView): compositor CPU 2D — cartões translúcidos sobre tiles custariam
     /// blending extra por frame a 5fps sem ganho de leitura.
@@ -664,7 +667,8 @@ final class MapFrameSource {
         let road = (info.roadName.isEmpty ? "Navegando…" : info.roadName) as NSString
         road.draw(in: CGRect(x: margin, y: 166, width: contentWidth, height: 84), withAttributes: roadAttrs)
 
-        // Bloco inferior: restante | chegada, e velocidade centralizada embaixo.
+        // Bloco inferior: restante | chegada (velocidade removida na entrada 32 — o
+        // bloco desceu de -130 pra -76 pra ocupar o rodapé da sidebar).
         let valueAttrs: [NSAttributedString.Key: Any] = [
             .font: UIFont.systemFont(ofSize: 26, weight: .bold),
             .foregroundColor: UIColor.white,
@@ -673,7 +677,7 @@ final class MapFrameSource {
             .font: UIFont.systemFont(ofSize: 15, weight: .medium),
             .foregroundColor: UIColor.gray,
         ]
-        let statsY = size.height - 130
+        let statsY = size.height - 76
 
         // Trânsito (entrada 28): "+X min trânsito" em laranja acima do bloco de stats,
         // só quando a última checagem mediu atraso ≥60s (senão é ruído — não desenha).
@@ -713,27 +717,8 @@ final class MapFrameSource {
             at: CGPoint(x: sidebarWidth - margin - etaLabelSize.width, y: statsY + 32),
             withAttributes: labelAttrs
         )
-
-        let speedAttrs: [NSAttributedString.Key: Any] = [
-            .font: UIFont.systemFont(ofSize: 46, weight: .heavy),
-            .foregroundColor: UIColor.white,
-        ]
-        let unitAttrs: [NSAttributedString.Key: Any] = [
-            .font: UIFont.systemFont(ofSize: 16, weight: .semibold),
-            .foregroundColor: UIColor.gray,
-        ]
-        let speed = "\(info.speedKmh)" as NSString
-        let unit = " km/h" as NSString
-        let speedSize = speed.size(withAttributes: speedAttrs)
-        let unitSize = unit.size(withAttributes: unitAttrs)
-        let totalWidth = speedSize.width + unitSize.width
-        let speedX = (sidebarWidth - totalWidth) / 2
-        let speedY = size.height - 64
-        speed.draw(at: CGPoint(x: speedX, y: speedY), withAttributes: speedAttrs)
-        unit.draw(
-            at: CGPoint(x: speedX + speedSize.width, y: speedY + speedSize.height - unitSize.height - 6),
-            withAttributes: unitAttrs
-        )
+        // Velocidade centralizada embaixo REMOVIDA na entrada 32 — a moto já mostra a
+        // velocidade no próprio painel, abaixo da área de espelhamento.
     }
 
     // MARK: - Formatação (mesmas regras do PanelView — manter em sincronia)
