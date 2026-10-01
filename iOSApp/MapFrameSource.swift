@@ -32,13 +32,14 @@ final class MapFrameSource {
     /// 5 frames/s (entrada 31, lote C — teste de campo): subido de 3fps pra deixar o
     /// giro/avanço do mapa mais fluido no modo bloqueado. Histórico: 1fps original;
     /// 3fps na entrada 26 (25º teste, "já virei a rua e ele ainda mostrava que eu tava
-    /// lá atrás"). O render CPU mede 1-6ms/frame em campo — a 5fps segue <5% de um
-    /// núcleo; cada frame ainda vira keyframe H264 (ver `feedSyntheticFrame`), então o
-    /// custo real é rádio/encoder (~4× menor que os 20fps do mirror normal). SE o 28º
-    /// teste mostrar contenção (queda de mirror/BLE em background), voltar pra 0.34.
+    /// lá atrás"). Render CPU medido em campo: 12-40ms/frame (logs de 17-29/09).
+    /// Entrada 34: a premissa antiga ("custo de rádio ~4× menor que o mirror normal")
+    /// estava ERRADA — todo frame era keyframe de ~180 KB (~6 Mbps); corrigido no
+    /// `MirrorVideoPipeline.feedSyntheticFrame`. Valor agora vem de `SyntheticVideo`
+    /// (fonte única, o encoder precisa do mesmo fps pro rate control).
     /// Trabalha em conjunto com o dead-reckoning (`deadReckonedCoordinate`), que corrige
     /// o resto da latência DESENHANDO a posição onde a moto deve estar AGORA.
-    private static let frameInterval: TimeInterval = 0.2
+    private static let frameInterval: TimeInterval = SyntheticVideo.frameInterval
 
     /// Queue só pro TICK do timer (mesma lógica anti-contenção de main thread dos outros
     /// arquivos) — o render em si roda na MainActor: é síncrono, barato (1-6ms/frame,
@@ -141,6 +142,18 @@ final class MapFrameSource {
         guard navigation.state == .navigating else { logSkip("navegação não está ativa (state=\(navigation.state))"); return }
         guard let location = navigation.lastLocation else { logSkip("sem coordenada atual (GPS ainda não entregou posição)"); return }
 
+        // Entrada 34: sem pipeline aceitando frame (sessão de mirror caiu e o painel ainda
+        // não reconectou), não renderiza — no log de 29/09 foram ~30 min desenhando 5fps
+        // pro nada (8.432 frames descartados), CPU e bateria gastos com o celular no bolso.
+        // Quando o painel volta (cmdType=112 em background), o pipeline religa o modo
+        // sintético e os frames voltam sozinhos neste mesmo timer.
+        guard MirrorVideoPipeline.shared.isAcceptingSyntheticFrames else {
+            logSkip("pipeline de vídeo não está aceitando frames (sessão de mirror caiu ou encoder indisponível) — aguardando o painel reconectar")
+            return
+        }
+        // Revisão da entrada 34: fila cheia (painel parou de puxar) → nem desenha. O
+        // próprio pipeline conta e loga (amostrado) o pulo.
+        if MirrorVideoPipeline.shared.shouldSkipSyntheticFrameForBackpressure() { return }
         let width = MirrorVideoPipeline.shared.currentTargetWidth
         let height = MirrorVideoPipeline.shared.currentTargetHeight
         guard width > 0, height > 0 else {

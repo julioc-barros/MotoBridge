@@ -8,7 +8,7 @@ import UIKit
 /// rua se o TestFlight realmente entregou o build novo. Formato: entrada do changelog
 /// (ESTADO_DO_PROJETO.md) + data. ATUALIZAR SEMPRE que subir um lote novo.
 enum AppBuildInfo {
-    static let label = "entrada 33 — 24/09/2026"
+    static let label = "entrada 34 — 01/10/2026"
 }
 
 /// Logo vetorial do MotoBridge (entrada 30): arco de ponte + seta de navegação,
@@ -126,7 +126,7 @@ private struct ConnectionTab: View {
                 Section("Status") {
                     LabeledContent("Estado", value: describe(ble.state))
                     if let status = ble.handshakeStatus {
-                        LabeledContent("Handshake", value: "\(status)")
+                        LabeledContent("Rede (cmd 80)", value: describeBuildNet(status))
                     }
                 }
                 Section("Ponte WiFi (mirror)") {
@@ -139,17 +139,28 @@ private struct ConnectionTab: View {
                         }
                     }
                     .pickerStyle(.segmented)
+                    // Entrada 34: o modo muda o phoneType do cmd 48 (iPhone na rede da moto,
+                    // Android no hotspot), que só vale numa conexão nova — trocar com o
+                    // painel conectado reinicia a conexão.
+                    .onChange(of: hotspotConfig.bridgeMode) { newMode in
+                        guard isBusy else { return }
+                        FrameLogger.shared.logEvent("UI: modo da ponte trocado pra \(newMode.label) com conexão ativa — reiniciando a conexão")
+                        ble.userRequestedFullRestart()
+                    }
                     if hotspotConfig.bridgeMode == .motoNet {
-                        if hotspotConfig.hasPanelNetwork {
-                            LabeledContent("WiFi da moto", value: hotspotConfig.panelSSID)
-                            LabeledContent("Senha", value: hotspotConfig.panelPassword)
+                        if let hint = ble.motoNetHint {
+                            Text(hint)
+                                .font(.callout.weight(.semibold))
+                                .foregroundStyle(.blue)
                         }
-                        // Entrada 33: a rede do painel é OCULTA — não aparece na lista
-                        // de WiFi (relato do 29º teste). O caminho principal é o join
-                        // automático (NEHotspot com hiddenSSID=true: o iOS pergunta
-                        // "Deseja conectar?" uma vez, igual ao app oficial); o fallback
-                        // manual precisa do "Outra…" porque a rede não é listada.
-                        Text("A rede da moto é oculta — não aparece na lista de WiFi. Aceite o aviso \"Deseja conectar?\" quando aparecer. Fallback manual: Ajustes → Wi-Fi → Outra… → digite nome e senha da rede da moto (WPA2; aparecem aqui após a 1ª conexão). O app anuncia o IP automaticamente quando o iPhone estiver nela.")
+                        if hotspotConfig.hasPanelNetwork {
+                            copyableRow("WiFi da moto", hotspotConfig.panelSSID)
+                            copyableRow("Senha", hotspotConfig.panelPassword)
+                        }
+                        // Entrada 34: passo a passo do fluxo do app oficial de iPhone — a
+                        // moto oferece a rede dela (só faz isso quando o celular se anuncia
+                        // como iPhone, o que a 0.34 passou a fazer neste modo).
+                        Text("1. Hotspot Pessoal DESLIGADO e Wi-Fi do iPhone ligado.\n2. Conectar ao painel: a moto oferece a rede dela e o iPhone pergunta \"Deseja conectar-se à rede…?\" — aceite.\n3. Se o aviso não aparecer: Ajustes → Wi-Fi → Outra… → nome e senha acima (WPA2/WPA3). O iPhone lembra e entra sozinho nas próximas vezes.\nO espelhamento liga sozinho quando o iPhone estiver na rede da moto.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     } else {
@@ -157,6 +168,12 @@ private struct ConnectionTab: View {
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                         SecureField("Senha do Hotspot Pessoal", text: $hotspotConfig.password)
+                        // Entrada 34 (log de 29/09): iPhone no WiFi do trabalho + Hotspot
+                        // ligado → ao sair do alcance desse WiFi o hotspot se reconfigurou
+                        // e o painel perdeu a imagem no meio do trajeto.
+                        Text("Com o Hotspot Pessoal, o iPhone não pode estar conectado a outro Wi-Fi (casa/trabalho): ao sair do alcance dele o hotspot reinicia e o painel perde a imagem. Antes de sair, desconecte/esqueça essa rede — ou use \"Rede da moto\".")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
                     }
                     LabeledContent("Ponte mirror", value: describe(mirrorBridge.status))
                 }
@@ -179,11 +196,50 @@ private struct ConnectionTab: View {
                     Button(action: { ble.userRequestedFullRestart() }) {
                         Label("Reiniciar conexão (reset completo)", systemImage: "arrow.clockwise.circle")
                     }
+
+                    // Revisão da entrada 34: o app só reconecta no painel memorizado (outro
+                    // painel por perto — moto de amigo — é ignorado). Pra trocar de painel:
+                    if let otherPanel = ble.ignoredOtherPanelName {
+                        Text("Outro painel por perto (\(otherPanel)) foi ignorado: o app só conecta no painel memorizado. Trocou de painel? Toque em \"Esquecer painel memorizado\".")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                    if ble.hasKnownPanel {
+                        Button(action: { ble.forgetKnownPanel() }) {
+                            Label("Esquecer painel memorizado", systemImage: "minus.circle")
+                        }
+                    }
                 }
                 // Seção explicativa do scan (UUID 6967 / fallback por nome) removida na
                 // entrada 30 — o histórico técnico segue em ESTADO_DO_PROJETO.md.
             }
             .navigationTitle("MotoBridge")
+        }
+    }
+
+    /// Linha com valor + botão de copiar (entrada 34 — SSID/senha da rede da moto pra
+    /// colar em Ajustes → Wi-Fi → Outra…).
+    private func copyableRow(_ title: String, _ value: String) -> some View {
+        HStack {
+            LabeledContent(title, value: value)
+            Button {
+                UIPasteboard.general.string = value
+            } label: {
+                Image(systemName: "doc.on.doc")
+            }
+            .buttonStyle(.borderless)
+        }
+    }
+
+    /// Status do cmd 80 em português (entrada 34 — ver `ECPHandshake.BuildNetStatus`).
+    private func describeBuildNet(_ status: Int) -> String {
+        switch ECPHandshake.BuildNetStatus(rawValue: status) {
+        case .authFail: return "\(status) — autenticação recusada"
+        case .authPending: return "\(status) — autenticando"
+        case .succeed: return "\(status) — rede montada"
+        case .carProvidesNetwork: return "\(status) — moto oferece a rede dela"
+        case .usePhoneAP: return "\(status) — moto pede o hotspot do celular"
+        case .none: return "\(status)"
         }
     }
 

@@ -90,28 +90,47 @@ public final class BLEManager: NSObject, ObservableObject {
     /// usuário), a flag acima é ignorada e tenta de novo — senão a credencial fresca
     /// viraria no-op pela sessão inteira.
     private var lastAttemptedPanelJoin: (ssid: String, pwd: String)?
-    /// Modo "rede da moto" (entrada 32): evita reanunciar o IP do celular (cmd 82 com
-    /// campo `"ip"`) a cada resposta de keepalive depois que o anúncio já saiu nesta
-    /// sessão de conexão. Só é setada quando o envio realmente acontece (se o en0 ainda
-    /// não tem IP — usuário não entrou no AP do painel — fica false e tenta de novo no
-    /// próximo cmd 80).
-    private var didOfferMotoNetBridge = false
-    /// Últimas credenciais do AP do painel vistas no cmd 80 status==1 NESTA sessão de
-    /// conexão — o `offerMotoNetBridgeIfNeeded` devolve exatamente esse ssid/pwd/auth no
-    /// cmd 82 (o painel valida que estamos falando da rede DELE).
+    /// Entrada 34: depois de uma falha do NEHotspot (fora o "Não conectar"), espera 30s
+    /// antes de tentar de novo — o code 8 se repetia a cada keepalive (~3s).
+    private var panelWifiJoinRetryNotBefore: Date?
+    /// Últimas credenciais da rede do painel vistas no cmd 80 status 1 NESTA sessão.
     private var lastCarNetInfo: ECPHandshake.CarNetDeviceInfo?
-    /// Fallback do identity-check no modo rede da moto: se ~2.5s depois do cmd 82 o
-    /// painel não mandar o cmd 83 (com o IP dele), chuta o gateway da faixa do celular
-    /// (último octeto → .1 — no AP do painel o gateway É o painel, historicamente
-    /// 192.168.13.1). Cancelado assim que o cmd 83 chegar.
-    private var motoNetIdentityFallbackTimer: Timer?
-    /// Evita logar "aguardando IP no en0" a cada keepalive enquanto o usuário ainda não
-    /// entrou na rede do painel — loga uma vez por sessão de conexão.
-    private var didLogAwaitingMotoNetIP = false
-    /// IP do celular anunciado no último cmd 82 do modo rede da moto — se o IP do en0
-    /// mudar depois (ex.: 1º envio saiu com o IP do WiFi de casa e o usuário só então
-    /// entrou no AP do painel), o anúncio é refeito com o IP novo.
-    private var lastAnnouncedMotoNetIP: String?
+    /// Entrada 34 — o painel ofereceu a rede própria (status 1) nesta sessão, e o IP do
+    /// en0 naquele momento: se o IP mudar depois disso, o iPhone trocou de rede (provável
+    /// entrada na rede do painel) e vale tentar o identity-check no gateway.
+    private var didSeeCarNetworkOffer = false
+    private var en0IPAtCarNetworkOffer: String?
+    /// Entrada 34 — controle das tentativas de identity-check do modo rede da moto (uma
+    /// a cada `motoNetRetryInterval` pro mesmo par IP-do-celular/alvo).
+    private var lastMotoNetAttempt: (phoneIP: String, target: String, at: Date)?
+    private static let motoNetRetryInterval: TimeInterval = 8.0
+    /// Entrada 34 (revisão): identity-checks feitos pela heurística "o IP mudou depois da
+    /// oferta" (IP fora da faixa conhecida da rede da moto) sem aceite, por IP do celular.
+    /// A heurística também pega um Wi-Fi qualquer em que o iPhone entre depois (café,
+    /// casa) — depois de `motoNetHeuristicMaxAttempts` tentativas, desiste daquele IP.
+    private var motoNetHeuristicAttempts: (phoneIP: String, count: Int)?
+    private static let motoNetHeuristicMaxAttempts = 4
+    /// 2ª revisão: o NEHotspot confirmou a entrada na rede do painel (apply OK ou code 13
+    /// "alreadyAssociated") — com o IP do en0 de ANTES do join, pra reconhecer o IP novo.
+    private var panelNetworkJoinConfirmation: (ipBeforeJoin: String?, alreadyAssociated: Bool)?
+    /// IP do en0 confirmado como sendo da rede do painel nesta sessão (ver acima).
+    private var confirmedPanelNetworkPhoneIP: String?
+    /// 2ª revisão: a tentativa de join em andamento começou ANTES da 1ª oferta da sessão
+    /// (a especulativa do status -1). Se ela falhar depois que a oferta chegou, a falha não
+    /// arma a espera de 30s — a rede só subiu agora, a próxima oferta tenta na hora.
+    private var panelJoinStartedBeforeOffer = false
+    /// Faixa vista nas sessões em que o iPhone entrou na rede do painel (8º teste:
+    /// celular 192.168.13.20/.21, painel 192.168.13.1). Substituída pela faixa aprendida
+    /// no primeiro identity-check aceito (`HotspotConfig.panelSubnetPrefix`).
+    private static let defaultPanelSubnetPrefix = "192.168.13."
+    /// Mensagens já logadas uma vez por sessão (status 2 no modo rede da moto, painel no
+    /// Hotspot Pessoal, status desconhecido...).
+    private var loggedOnceKeys: Set<String> = []
+
+    /// Entrada 34: situação da ponte no modo "Rede da moto", pra UI (aba Conexão) mostrar
+    /// o que está acontecendo e o que o usuário precisa fazer — antes o único retorno era
+    /// o log exportado.
+    @Published public private(set) var motoNetHint: String?
 
     /// true só quando o usuário aperta "Desconectar" de propósito — diferencia isso de
     /// uma queda inesperada (Bug B, ver ESTADO_DO_PROJETO.md seção 7.8) pra saber se deve
@@ -163,6 +182,66 @@ public final class BLEManager: NSObject, ObservableObject {
     /// false depois que caiu pro fallback sem filtro (fase 2), quando passamos a exigir
     /// o match por prefixo de nome em vez de confiar no filtro do CoreBluetooth.
     private var isUUIDFilteredScan = false
+
+    /// Entrada 34 — RECONEXÃO EM BACKGROUND (causa nº 1 da "tela que cai e não volta"):
+    /// nos 4 logs de campo (17, 23, 24 e 29/09) o scan pós-reset rodou de 2 a 30 min com o
+    /// celular bloqueado SEM achar NADA (nem "sem match"), e no instante em que o app
+    /// voltava pro foreground apareciam dezenas de aparelhos. Dois motivos somados:
+    ///  1. a fase 2 do scan (`withServices: nil`) é CEGA em background — o iOS só entrega
+    ///     resultado de scan com filtro de serviço quando o app não está ativo;
+    ///  2. o painel só põe o UUID 6967 e o nome `WSB_EC_` no SCAN RESPONSE — o anúncio
+    ///     principal (ADV_IND) leva só manufacturer data com o MAC (conferido no
+    ///     btsnoop_hci.log: ADV_IND = [0xFF dd0d3003bdb5]; SCAN_RSP = [0x03 6967,
+    ///     0x16 b360…, 0x09 "WSB_EC_BDB5"]), o que deixa até o scan COM filtro frágil
+    ///     com o celular bloqueado.
+    /// A saída canônica do iOS pra reconectar num aparelho JÁ CONHECIDO é a conexão
+    /// pendente: `retrievePeripherals(withIdentifiers:)` + `connect()` — não expira, não
+    /// depende do conteúdo do anúncio e funciona em background (`bluetooth-central`): o
+    /// próprio controlador BLE conecta assim que o painel anunciar.
+    private static let knownPanelIdentifierKey = "motobridge.panel.peripheralID"
+    /// Identificador (CBPeripheral.identifier) do painel da última sessão que fechou o
+    /// handshake (status 2) — persistido pra sobreviver a reinício do app.
+    private var knownPanelIdentifier: UUID? {
+        get { UserDefaults.standard.string(forKey: Self.knownPanelIdentifierKey).flatMap(UUID.init(uuidString:)) }
+        set {
+            UserDefaults.standard.set(newValue?.uuidString, forKey: Self.knownPanelIdentifierKey)
+            hasKnownPanel = newValue != nil || knownPanelName != nil
+        }
+    }
+    /// Entrada 34 (2ª revisão): nome anunciado do painel memorizado (`WSB_EC_` + fim do
+    /// MAC, ex.: `WSB_EC_BDB5`). O identificador do iOS pode mudar (Redefinir Ajustes de
+    /// Rede, cache do Bluetooth limpo) — sem o nome, o próprio painel do usuário passaria a
+    /// ser ignorado como "outro painel" pra sempre.
+    private static let knownPanelNameKey = "motobridge.panel.name"
+    private var knownPanelName: String? {
+        get { UserDefaults.standard.string(forKey: Self.knownPanelNameKey) }
+        set {
+            UserDefaults.standard.set(newValue, forKey: Self.knownPanelNameKey)
+            hasKnownPanel = knownPanelIdentifier != nil || newValue != nil
+        }
+    }
+    /// Nome anunciado do periférico aceito pelo scan nesta procura (pra memorizar junto).
+    private var lastDiscoveredPanelName: String?
+    /// true enquanto há um `connect()` pendente pro painel conhecido (evita rearmar em
+    /// cima de si mesmo quando `startScan()` é chamado duas vezes seguidas — ex.:
+    /// auto-reconnect + rearme do reset completo).
+    private var hasPendingKnownConnect = false
+    /// Entrada 34 (revisão): falhas SEGUIDAS da conexão pendente com o scan rodando — o
+    /// rearme usa respiro crescente (2, 4, 8, 16, 30s) pra uma falha persistente não virar
+    /// um ciclo que acorda o app a cada 2s. Zera quando conecta.
+    private var pendingConnectFailures = 0
+    private var pendingRearmTimer: Timer?
+    /// Entrada 34 (revisão): watchdog das fases de conexão que não têm timeout no
+    /// CoreBluetooth (connect direto depois do scan, descoberta de serviço/característica
+    /// GATT). Sem ele, um aparelho que não responde (ou sem o serviço b360) prendia o app em
+    /// "Conectando…"/"Descobrindo serviços…" pra sempre. NÃO cobre a conexão pendente (essa
+    /// nunca expira de propósito — o estado fica em `.scanning` enquanto ela espera).
+    private var connectWatchdogTimer: Timer?
+    private static let connectWatchdogTimeout: TimeInterval = 15.0
+    /// Entrada 34 (revisão), pra UI: existe painel memorizado (botão "Esquecer painel") e o
+    /// nome de outro painel visto e IGNORADO nesta procura (rolê em grupo / troca de painel).
+    @Published public private(set) var hasKnownPanel = false
+    @Published public private(set) var ignoredOtherPanelName: String?
 
     /// Identificador estável do celular, mandado no COMMAND_EC_BTP_CLIENT_INFO (48).
     /// Gerar uma vez e persistir (ex.: UserDefaults) em vez de recriar a cada sessão.
@@ -261,6 +340,12 @@ public final class BLEManager: NSObject, ObservableObject {
         self.phoneID = phoneID
         super.init()
         centralManager = CBCentralManager(delegate: self, queue: bleQueue)
+        // Entrada 34: identity-check aceito → guarda o IP do painel (recuperação leve) e,
+        // no modo rede da moto, aprende a faixa da rede do painel.
+        mirrorBridge.onAccepted = { [weak self] panelIP in
+            self?.handleIdentityAccepted(panelIP: panelIP)
+        }
+        hasKnownPanel = knownPanelIdentifier != nil || knownPanelName != nil
         observeAppLifecycle()
         NetworkDiagnostics.shared.start()
         Self.shared = self
@@ -280,6 +365,7 @@ public final class BLEManager: NSObject, ObservableObject {
                 guard let self else { return }
                 FrameLogger.shared.logEvent("app foi para background — estado BLE atual: \(self.state)")
                 self.beginBackgroundTask()
+                self.adaptScanToBackground()
             }
         }
         NotificationCenter.default.addObserver(
@@ -289,6 +375,193 @@ public final class BLEManager: NSObject, ObservableObject {
                 guard let self else { return }
                 FrameLogger.shared.logEvent("app voltou pro foreground — estado BLE atual: \(self.state)")
                 self.endBackgroundTask()
+                self.adaptScanToForeground()
+            }
+        }
+    }
+
+    /// Entrada 34: se o app vai pra background no meio de um scan que já caiu pra fase 2
+    /// (sem filtro), volta pro scan COM filtro — o sem filtro não entrega nada em
+    /// background (ver `knownPanelIdentifierKey`) — e garante a conexão pendente armada.
+    private func adaptScanToBackground() {
+        guard state == .scanning, !didFindPeripheral, !userInitiatedDisconnect else { return }
+        fallbackScanTimer?.invalidate()
+        fallbackScanTimer = nil
+        if !isUUIDFilteredScan {
+            isUUIDFilteredScan = true
+            centralManager.stopScan()
+            centralManager.scanForPeripherals(withServices: [Self.advertisedServiceUUID], options: nil)
+            FrameLogger.shared.logEvent("scan: app foi pra background — voltando pro scan COM filtro (o sem filtro é cego em background)")
+        }
+        armPendingConnectToKnownPanel()
+    }
+
+    /// Entrada 34: na volta pro foreground com scan em andamento, recomeça as fases do
+    /// zero — garante os parâmetros de foreground (scan ativo, que lê o scan response) e
+    /// reabre a janela do fallback por nome. A conexão pendente continua armada.
+    private func adaptScanToForeground() {
+        guard state == .scanning, !didFindPeripheral, !userInitiatedDisconnect else { return }
+        FrameLogger.shared.logEvent("scan: app voltou pro foreground — reiniciando o scan (filtro 6967 e, em 6s, fallback por nome)")
+        beginScanPhases()
+        armPendingConnectToKnownPanel()
+    }
+
+    /// Entrada 34: arma (ou mantém) a conexão pendente com o painel conhecido — ver
+    /// `knownPanelIdentifierKey`. Roda em paralelo ao scan: quem achar primeiro ganha.
+    private func armPendingConnectToKnownPanel() {
+        guard let identifier = knownPanelIdentifier else { return }
+        if hasPendingKnownConnect, panelPeripheral?.identifier == identifier { return }
+        guard let peripheral = centralManager.retrievePeripherals(withIdentifiers: [identifier]).first else {
+            // 2ª revisão: identificador que o iOS não conhece mais (Redefinir Ajustes de Rede
+            // etc.) não serve nem pra pendente nem pra reconhecer o painel no scan — sem o
+            // nome memorizado, esquece (o próximo painel que autenticar vira o memorizado).
+            if let name = knownPanelName {
+                FrameLogger.shared.logEvent("reconexão: painel conhecido não está mais no cache do iOS — fica só o scan (reconhece o painel pelo nome \(name))")
+            } else {
+                FrameLogger.shared.logEvent("reconexão: painel conhecido não está mais no cache do iOS e não temos o nome dele — esquecendo; fica só o scan")
+            }
+            knownPanelIdentifier = nil
+            return
+        }
+        panelPeripheral = peripheral
+        peripheral.delegate = self
+        hasPendingKnownConnect = true
+        centralManager.connect(peripheral, options: nil)
+        FrameLogger.shared.logEvent("reconexão: conexão PENDENTE armada com o painel conhecido (não expira; o iOS conecta sozinho quando ele anunciar, inclusive com o celular bloqueado)")
+    }
+
+    /// Entrada 34 (revisão): botão "Esquecer painel memorizado" — pra trocar de painel.
+    /// Cancela a conexão pendente com o antigo; o próximo painel que fechar a autenticação
+    /// vira o memorizado (se estiver conectado agora, é este mesmo, no próximo cmd 80).
+    public func forgetKnownPanel() {
+        FrameLogger.shared.logEvent("UI: usuário tocou \"Esquecer painel memorizado\"")
+        knownPanelIdentifier = nil
+        knownPanelName = nil
+        ignoredOtherPanelName = nil
+        pendingRearmTimer?.invalidate()
+        pendingRearmTimer = nil
+        if hasPendingKnownConnect, let pending = panelPeripheral {
+            hasPendingKnownConnect = false
+            panelPeripheral = nil
+            centralManager.cancelPeripheralConnection(pending)
+        }
+    }
+
+    /// Reconexão automática 2s depois de uma queda/falha que não foi pedida pelo usuário.
+    private func scheduleAutoReconnect() {
+        autoReconnectCount += 1
+        FrameLogger.shared.logEvent("auto-reconnect #\(autoReconnectCount) agendado em 2s")
+        reconnectTimer?.invalidate()
+        reconnectTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, !self.userInitiatedDisconnect else { return }
+                // Entrada 34 (revisão): só recomeça se continuar desconectado — nesses 2s
+                // um didDiscover, a conexão pendente ou um toque em Conectar podem já ter
+                // avançado o estado, e um startScan() por cima voltaria pra `.scanning` no
+                // meio da conexão (com o scan rodando junto com o painel já conectado).
+                guard case .disconnected = self.state else { return }
+                self.startScan()
+            }
+        }
+    }
+
+    /// Entrada 34 (revisão) — ver `connectWatchdogTimer`. Rearma a cada fase (o estado
+    /// esperado é o atual); se em 15s o estado não mudou, derruba a tentativa e recomeça.
+    private func armConnectWatchdog(phase: String, onlyInForeground: Bool = false) {
+        connectWatchdogTimer?.invalidate()
+        let expectedState = state
+        connectWatchdogTimer = Timer.scheduledTimer(withTimeInterval: Self.connectWatchdogTimeout, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, !self.userInitiatedDisconnect, self.state == expectedState else { return }
+                // 2ª revisão: em background o connect() não expira (é o que queremos) e o
+                // Timer só roda quando o app acorda — às vezes ATRASADO, antes do próprio
+                // didConnect que acordou o app, derrubando uma conexão boa. Nessa fase o
+                // watchdog só decide com o app ativo; em background, rearma.
+                if onlyInForeground && UIApplication.shared.applicationState != .active {
+                    self.armConnectWatchdog(phase: phase, onlyInForeground: true)
+                    return
+                }
+                FrameLogger.shared.logEvent("watchdog BLE: \(Int(Self.connectWatchdogTimeout))s sem progresso em \(self.state) (\(phase)) — cancelando a tentativa e reconectando")
+                self.connectWatchdogTimer = nil
+                // `panelPeripheral = nil` antes do cancelamento: o callback dele cai no guard
+                // de "periférico que não é mais o atual" (sem auto-reconnect duplicado).
+                if let peripheral = self.panelPeripheral {
+                    self.panelPeripheral = nil
+                    self.centralManager.cancelPeripheralConnection(peripheral)
+                }
+                self.hasPendingKnownConnect = false
+                self.writeCharacteristic = nil
+                self.state = .disconnected(reason: "sem progresso em \(phase)")
+                self.scheduleAutoReconnect()
+            }
+        }
+    }
+
+    private func cancelConnectWatchdog() {
+        connectWatchdogTimer?.invalidate()
+        connectWatchdogTimer = nil
+    }
+
+    /// Entrada 34 (revisão): a conexão PENDENTE falhou com o scan ainda rodando — rearma
+    /// só ela, com respiro crescente (ver `pendingConnectFailures`).
+    private func schedulePendingConnectRearm() {
+        pendingConnectFailures += 1
+        let delay = min(30.0, 2.0 * Double(1 << min(pendingConnectFailures - 1, 4)))
+        FrameLogger.shared.logEvent("reconexão: conexão pendente falhou (\(pendingConnectFailures)ª seguida) com o scan rodando — rearmando em \(Int(delay))s")
+        pendingRearmTimer?.invalidate()
+        pendingRearmTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, !self.userInitiatedDisconnect, self.state == .scanning,
+                      !self.didFindPeripheral else { return }
+                self.pendingRearmTimer = nil
+                self.armPendingConnectToKnownPanel()
+            }
+        }
+    }
+
+    /// Para o scan e os timers dele — usado quando o painel foi achado (scan) ou
+    /// conectou direto pela conexão pendente.
+    private func stopScanAndScanTimers() {
+        didFindPeripheral = true
+        fallbackScanTimer?.invalidate()
+        fallbackScanTimer = nil
+        scanEscalationTimer?.invalidate()
+        scanEscalationTimer = nil
+        pendingRearmTimer?.invalidate()
+        pendingRearmTimer = nil
+        centralManager.stopScan()
+    }
+
+    /// Fases do scan: 1) filtro pelo UUID 6967; 2) depois de 6s sem achado, sem filtro +
+    /// casamento por nome — SÓ com o app ativo (entrada 34: em background a fase 2 é cega,
+    /// então lá o scan fica na fase 1 e a conexão pendente faz o trabalho pesado).
+    private func beginScanPhases() {
+        isUUIDFilteredScan = true
+        centralManager.stopScan()
+        // Fase 1: filtra pelo UUID de 16 bits realmente visto no scan response (6967).
+        // Diferente do bug antigo, isso NÃO usa o UUID de 128 bits do serviço GATT
+        // (esse só existe depois de conectar — ver comentário da classe).
+        centralManager.scanForPeripherals(withServices: [Self.advertisedServiceUUID], options: nil)
+
+        // Fase 2 (fallback): se em ~6s a fase 1 não achou nada — por exemplo, uma
+        // variante de firmware que anuncie um UUID diferente — reescaneia sem filtro
+        // nenhum e casa pelo prefixo do nome local (WSB_EC_) em didDiscover.
+        fallbackScanTimer?.invalidate()
+        fallbackScanTimer = Timer.scheduledTimer(withTimeInterval: 6.0, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, !self.didFindPeripheral, self.state == .scanning else { return }
+                // Mesma defesa do `didDiscover` (ver comentário lá, achado no 16º teste) —
+                // se `disconnect()` invalidou esse timer bem no instante em que ele ia
+                // disparar, essa checagem evita reabrir um scan sem filtro depois que o
+                // usuário já pediu pra desconectar.
+                guard !self.userInitiatedDisconnect else { return }
+                guard UIApplication.shared.applicationState == .active else {
+                    FrameLogger.shared.logEvent("scan: app em background — mantendo o scan COM filtro (sem filtro o iOS não entrega nada em background); conexão pendente segue armada")
+                    return
+                }
+                self.isUUIDFilteredScan = false
+                self.centralManager.stopScan()
+                self.centralManager.scanForPeripherals(withServices: nil, options: nil)
             }
         }
     }
@@ -315,32 +588,21 @@ public final class BLEManager: NSObject, ObservableObject {
         guard centralManager.state == .poweredOn else { return }
         reconnectTimer?.invalidate()
         reconnectTimer = nil
+        cancelConnectWatchdog()
+        pendingRearmTimer?.invalidate()
+        pendingRearmTimer = nil
         userInitiatedDisconnect = false
         state = .scanning
         didFindPeripheral = false
-        isUUIDFilteredScan = true
-        // Fase 1: filtra pelo UUID de 16 bits realmente visto no advertisement (6967).
-        // Diferente do bug antigo, isso NÃO usa o UUID de 128 bits do serviço GATT
-        // (esse só existe depois de conectar — ver comentário da classe).
-        centralManager.scanForPeripherals(withServices: [Self.advertisedServiceUUID], options: nil)
-
-        // Fase 2 (fallback): se em ~6s a fase 1 não achou nada — por exemplo, uma
-        // variante de firmware que anuncie um UUID diferente — reescaneia sem filtro
-        // nenhum e casa pelo prefixo do nome local (WSB_EC_) em didDiscover.
-        fallbackScanTimer?.invalidate()
-        fallbackScanTimer = Timer.scheduledTimer(withTimeInterval: 6.0, repeats: false) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, !self.didFindPeripheral else { return }
-                // Mesma defesa do `didDiscover` (ver comentário lá, achado no 16º teste) —
-                // se `disconnect()` invalidou esse timer bem no instante em que ele ia
-                // disparar, essa checagem evita reabrir um scan sem filtro depois que o
-                // usuário já pediu pra desconectar.
-                guard !self.userInitiatedDisconnect else { return }
-                self.isUUIDFilteredScan = false
-                self.centralManager.stopScan()
-                self.centralManager.scanForPeripherals(withServices: nil, options: nil)
-            }
-        }
+        ignoredOtherPanelName = nil
+        lastDiscoveredPanelName = nil
+        // Entrada 34: modo da ponte + se já existe painel conhecido no início de cada
+        // procura — o log de 29/09 não permitia saber nem o modo nem o build em uso.
+        FrameLogger.shared.logEvent("scan: procurando o painel (ponte WiFi em modo \(hotspotConfig?.bridgeMode.label ?? "?"); painel conhecido: \(hasKnownPanel ? "sim\(knownPanelName.map { " (\($0))" } ?? "")" : "não"))")
+        beginScanPhases()
+        // Entrada 34: conexão pendente com o painel conhecido, em paralelo ao scan — é o
+        // que funciona com o celular bloqueado (ver `knownPanelIdentifierKey`).
+        armPendingConnectToKnownPanel()
 
         // Escalada (25º teste + Bug A, entrada 31) — agora REPETITIVA, com dois casos:
         //  1. Listeners ainda abertos (caso original do 25º teste): reset completo, 1×
@@ -391,6 +653,26 @@ public final class BLEManager: NSObject, ObservableObject {
         }
     }
 
+    /// Zera o estado POR SESSÃO da ponte WiFi (os dois modos) — usado no "Desconectar" e
+    /// no reset completo. Entrada 34: centralizado (antes eram duas listas iguais).
+    private func resetBridgeSessionState() {
+        didOfferWifiBridge = false
+        didAttemptPanelWifiJoin = false
+        lastAttemptedPanelJoin = nil
+        panelWifiJoinRetryNotBefore = nil
+        lastCarNetInfo = nil
+        didSeeCarNetworkOffer = false
+        en0IPAtCarNetworkOffer = nil
+        lastMotoNetAttempt = nil
+        loggedOnceKeys.removeAll()
+        lastKnownPanelIP = nil
+        motoNetHint = nil
+        motoNetHeuristicAttempts = nil
+        panelNetworkJoinConfirmation = nil
+        confirmedPanelNetworkPhoneIP = nil
+        panelJoinStartedBeforeOffer = false
+    }
+
     public func disconnect() {
         FrameLogger.shared.logEvent("BLEManager.disconnect() chamado — call stack: "
             + Thread.callStackSymbols.prefix(6).joined(separator: " | "))
@@ -418,22 +700,35 @@ public final class BLEManager: NSObject, ObservableObject {
         lastLightMirrorRecoveryAt = nil
         handshakeTimerSource?.cancel()
         handshakeTimerSource = nil
-        didOfferWifiBridge = false
-        didAttemptPanelWifiJoin = false
-        lastAttemptedPanelJoin = nil
-        didOfferMotoNetBridge = false
-        didLogAwaitingMotoNetIP = false
-        lastAnnouncedMotoNetIP = nil
-        lastCarNetInfo = nil
-        motoNetIdentityFallbackTimer?.invalidate()
-        motoNetIdentityFallbackTimer = nil
-        lastKnownPanelIP = nil
+        resetBridgeSessionState()
         lastMirrorReconnectAttempt = nil
         handshakeTickCount = 0
+        hasPendingKnownConnect = false
+        pendingConnectFailures = 0
+        pendingRearmTimer?.invalidate()
+        pendingRearmTimer = nil
+        cancelConnectWatchdog()
         mirrorBridge.disconnect()
         MirrorStreamListener.shared.stop()
+        // Cancela também uma conexão PENDENTE (entrada 34) — senão o iOS reconectaria
+        // sozinho depois do "Desconectar" do usuário.
         if let peripheral = panelPeripheral {
             centralManager.cancelPeripheralConnection(peripheral)
+            // 2ª revisão: sem conexão estabelecida (scan com pendente / connect direto) não
+            // há callback garantido, e um callback atrasado não pode ser confundido com a
+            // PRÓXIMA tentativa (Desconectar → Conectar rápido) — solta o periférico já.
+            if state == .scanning || state == .connecting {
+                panelPeripheral = nil
+                writeCharacteristic = nil
+            }
+        }
+        // Sem conexão estabelecida não há garantia de `didDisconnectPeripheral` — sem isto
+        // a UI ficava em "Procurando painel…" (botão Conectar desabilitado) depois de um
+        // "Desconectar" tocado durante o scan. Entrada 34 (revisão): idem em
+        // `.connectedMirrorOnly` (o BLE já tinha caído — nenhum callback vai chegar) e em
+        // qualquer estado sem periférico.
+        if panelPeripheral == nil || state == .scanning || state == .connecting || state == .connectedMirrorOnly {
+            state = .disconnected(reason: "desconectado pelo usuário")
         }
     }
 
@@ -466,7 +761,7 @@ public final class BLEManager: NSObject, ObservableObject {
         lastMirrorReconnectAttempt = Date()
         FrameLogger.shared.logEvent("reconnectMirrorBridge: mirror caiu com BLE ainda conectado — reabrindo listeners e reconectando identity-check em \(ip)")
         MirrorStreamListener.shared.start()
-        mirrorBridge.connect(toPanelIP: ip)
+        mirrorBridge.connect(toPanelIP: ip, requireWiFi: hotspotConfig?.bridgeMode == .motoNet && !ip.hasPrefix("172.20.10."))
     }
 
     /// Ponto único de decisão quando a sessão de MIRROR morre (chamado pelo watchdog de
@@ -544,21 +839,20 @@ public final class BLEManager: NSObject, ObservableObject {
         handshakeTimerSource = nil
         MirrorStreamListener.shared.stop()
         mirrorBridge.disconnect()
-        didOfferWifiBridge = false
-        didAttemptPanelWifiJoin = false
-        lastAttemptedPanelJoin = nil
-        didOfferMotoNetBridge = false
-        didLogAwaitingMotoNetIP = false
-        lastAnnouncedMotoNetIP = nil
-        lastCarNetInfo = nil
-        motoNetIdentityFallbackTimer?.invalidate()
-        motoNetIdentityFallbackTimer = nil
-        lastKnownPanelIP = nil
+        resetBridgeSessionState()
         lastMirrorReconnectAttempt = nil
         lastLightMirrorRecoveryAt = nil
         handshakeTickCount = 0
         handshakeStatus = nil
+        hasPendingKnownConnect = false
+        pendingRearmTimer?.invalidate()
+        pendingRearmTimer = nil
+        cancelConnectWatchdog()
         if let peripheral = panelPeripheral {
+            // `panelPeripheral = nil` logo em seguida faz o `didDisconnectPeripheral`
+            // deste cancelamento cair no guard de "periférico que não é mais o atual"
+            // (entrada 34) — o recomeço fica só com o rearme abaixo, sem o auto-reconnect
+            // duplicado que o log de 29/09 mostrava (dois "estado: scanning" em 1s).
             centralManager.cancelPeripheralConnection(peripheral)
             panelPeripheral = nil
             writeCharacteristic = nil
@@ -574,6 +868,9 @@ public final class BLEManager: NSObject, ObservableObject {
                 self.isFullResetInProgress = false
                 self.fullResetStartedAt = nil
                 guard !self.userInitiatedDisconnect else { return }
+                // 2ª revisão: nos 3s o botão Conectar fica habilitado — se o usuário já
+                // recomeçou (scan/conexão em andamento), não volta pra `.scanning` por cima.
+                guard case .disconnected = self.state else { return }
                 self.startScan()
             }
         }
@@ -583,85 +880,217 @@ public final class BLEManager: NSObject, ObservableObject {
     /// Hotspot Pessoal assim que o handshake BLE fecha (status 2) — uma vez por conexão.
     /// O painel deve responder com cmd 83 (`networkInterfaceReport`), tratado em
     /// `didUpdateValueFor`, que dispara a conexão do `mirrorBridge` na porta 10930.
-    /// Entrada 32: só roda quando `bridgeMode == .hotspot` — no modo padrão (rede da
-    /// moto) quem cuida do cmd 82 é `offerMotoNetBridgeIfNeeded`.
+    /// Entrada 32: só roda quando `bridgeMode == .hotspot`. Entrada 34: é a resposta ao
+    /// status 2 do cmd 80 ("use o AP do celular", ver `ECPHandshake.BuildNetStatus`); no
+    /// modo rede da moto não existe cmd 82 (ver `connectOverMotoNetIfPossible`).
     private func offerWifiBridgeIfNeeded() {
         guard hotspotConfig?.bridgeMode == .hotspot else { return }
         guard !didOfferWifiBridge, let config = hotspotConfig, config.isConfigured else { return }
         didOfferWifiBridge = true
+        // Entrada 34 (log de 29/09): o iPhone estava no WiFi do trabalho (en0=10.0.0.155)
+        // E com o Hotspot Pessoal ligado; ao sair do alcance desse WiFi o hotspot se
+        // reconfigurou e o painel perdeu a imagem 80s depois de sair, sem voltar. Deixa
+        // isso explícito no log (o en0 com IP = iPhone associado a OUTRA rede WiFi).
+        if let otherWiFiIP = NetworkDiagnostics.currentWiFiIPv4() {
+            FrameLogger.shared.logEvent("ATENÇÃO ponte em modo Hotspot Pessoal com o iPhone também conectado a outra rede WiFi (en0=\(otherWiFiIP)): ao sair do alcance dela o hotspot reinicia e o painel cai. Prefira o modo \"Rede da moto\" ou desligue/esqueça essa rede antes de sair")
+        } else {
+            FrameLogger.shared.logEvent("ponte em modo Hotspot Pessoal — mandando cmd 82 com o SSID do hotspot")
+        }
         let info = ECPWifiBridge.APInfo(auth: "WPA2", ssid: config.ssid, pwd: config.password, ip: nil)
         if let apInfoFrame = try? ECPWifiBridge.buildAPInfo(info) {
             send(apInfoFrame)
         }
     }
 
-    /// Modo REDE DA MOTO (entrada 32, padrão) — réplica do fluxo "connectByAp" do app
-    /// oficial (`WifiNetworkOwner.tryConnectToServer`, achado na análise do APK): o
-    /// CELULAR entra no AP do painel (`AP630_BDB5`/`88888888`, anunciado no cmd 80
-    /// status==1) e então anuncia o próprio IP nessa rede via cmd 82 (campo `"ip"` do
-    /// `buildAPInfo` — o app oficial manda exatamente isso, capturado como
-    /// `"ip":"192.168.49.1"`). Com o IP em mãos o painel sabe onde estão os servidores
-    /// TCP do celular (10920/21/22) e conecta de volta.
+    /// Modo REDE DA MOTO (entrada 32; reescrito na entrada 34) — réplica do fluxo
+    /// "connectByAp" do app oficial, agora lido direto no APK decompilado:
+    /// `WifiNetworkOwner.tryConnectToServer()` → `MDNSClient.connectByAp(IP do painel,
+    /// 10930)`, com o socket preso à interface WiFi. Ou seja: com o iPhone NA rede do
+    /// painel, o celular abre os servidores (10920/21/22) e faz o identity-check direto no
+    /// IP do painel; o painel aprende o IP do celular pela própria conexão e disca de volta.
     ///
-    /// Por que isso resolve a queda crônica: a rede do painel não depende de internet —
-    /// diferente do Hotspot Pessoal, que o iOS derruba sozinho sem rede celular (NWError
-    /// 49 "Can't assign requested address" nos logs de 12–15/09 e 17–23/09, entrada 57).
+    /// Entrada 34 — SEM cmd 82 neste modo: no decompilado o cmd 82 é o
+    /// "EcBtpRequestBuildNet" com o AP do CELULAR (PhoneApInfo), resposta ao status 2
+    /// ("use o AP do celular") — é o fluxo do hotspot/P2P. A 0.32/0.33 mandava cmd 82 com
+    /// o SSID do PRÓPRIO painel + IP do celular, o que no máximo confunde o painel (pode
+    /// até fazê-lo tentar entrar na própria rede como cliente).
     ///
-    /// Chamado a cada cmd 80 (status 1 ou 2): enquanto o en0 não tiver IP (usuário ainda
-    /// fora do AP do painel — NEHotspot falha com code 8 no sideload grátis, então o
-    /// join costuma ser manual em Ajustes), não seta a flag e tenta de novo no próximo
-    /// tick. Falso positivo (celular no WiFi de casa) é inofensivo: o painel não alcança
-    /// o IP anunciado e continua em status 1; quando o usuário trocar pro AP do painel o
-    /// IP do en0 muda, mas aí a sessão BLE continua a mesma — por isso o reanúncio também
-    /// acontece se o IP mudar depois do primeiro envio (ver `lastAnnouncedMotoNetIP`).
-    private func offerMotoNetBridgeIfNeeded() {
+    /// Alvo do identity-check: IP do cmd 83 se o painel mandar; senão o gateway da faixa do
+    /// iPhone (último octeto → .1 — no AP do painel o gateway É o painel, 192.168.13.1 nos
+    /// testes de setembro). Só tenta quando há sinal de que o en0 está na rede do painel
+    /// (IP na faixa conhecida, ou o IP mudou depois que o painel ofereceu a rede) — senão
+    /// ficaria batendo no roteador de casa/trabalho a cada keepalive.
+    private func connectOverMotoNetIfPossible() {
         guard hotspotConfig?.bridgeMode == .motoNet else { return }
+        // Sessão de mirror já de pé, ou identity-check em andamento → nada a fazer.
+        if MirrorStreamListener.shared.isMirrorSessionAlive { return }
+        if mirrorBridge.status == .connecting || mirrorBridge.status == .sentIdentity { return }
+        let networkName = lastCarNetInfo?.ssid ?? hotspotConfig?.panelSSID ?? ""
         guard let phoneIP = NetworkDiagnostics.currentWiFiIPv4() else {
-            if !didLogAwaitingMotoNetIP {
-                didLogAwaitingMotoNetIP = true
-                let hint = lastCarNetInfo?.ssid ?? hotspotConfig?.panelSSID ?? "AP do painel"
-                FrameLogger.shared.logEvent("rede da moto: aguardando IP no en0 — conecte o iPhone no WiFi \"\(hint)\" (Ajustes → Wi-Fi) se o join automático falhar; vou reanunciar sozinho quando o IP aparecer")
-            }
+            logOnce("motoNetNoIP", "rede da moto: aguardando o iPhone entrar na rede do painel\(networkName.isEmpty ? "" : " (\(networkName))") — Wi-Fi sem IP (Wi-Fi desligado ou ainda conectando)")
             return
         }
-        // Reanuncia se ainda não anunciou nesta sessão OU se o IP mudou (ex.: primeiro
-        // envio saiu com o IP do WiFi de casa e o usuário só depois entrou no AP do
-        // painel — sem isso o painel ficaria com um IP inalcançável pra sempre).
-        guard !didOfferMotoNetBridge || phoneIP != lastAnnouncedMotoNetIP else { return }
-        let ssid = lastCarNetInfo?.ssid ?? hotspotConfig?.panelSSID ?? ""
-        let pwd = lastCarNetInfo?.pwd ?? hotspotConfig?.panelPassword ?? ""
-        let auth = lastCarNetInfo?.auth ?? "WPA2"
-        let info = ECPWifiBridge.APInfo(auth: auth, ssid: ssid, pwd: pwd, ip: phoneIP)
-        // Flags só DEPOIS do build dar certo (achado da revisão independente): se o
-        // frame falhar, nada foi anunciado — deixa tentar de novo no próximo cmd 80.
-        guard let apInfoFrame = try? ECPWifiBridge.buildAPInfo(info) else {
-            FrameLogger.shared.logEvent("rede da moto: buildAPInfo falhou — cmd 82 NÃO enviado (tenta de novo no próximo cmd 80)")
+        // 2ª revisão: o NEHotspot confirmou a entrada na rede do painel (apply OK ou code 13)
+        // → o 1º IP do en0 depois disso (diferente do de antes do join) É dessa rede — vale
+        // pra qualquer faixa, inclusive uma que não é a padrão nem a aprendida.
+        if let joined = panelNetworkJoinConfirmation, joined.alreadyAssociated || phoneIP != joined.ipBeforeJoin {
+            panelNetworkJoinConfirmation = nil
+            confirmedPanelNetworkPhoneIP = phoneIP
+            FrameLogger.shared.logEvent("rede da moto: entrada confirmada pelo iOS — en0=\(phoneIP) é a rede do painel")
+        }
+        // Alvo: o IP do painel já visto NESTA faixa (cmd 83 / identity-check aceito), senão o
+        // gateway. Entrada 34 (revisão): um IP de painel de OUTRA faixa (ex.: 172.20.10.x,
+        // de quando o painel entrou no Hotspot Pessoal) não serve na rede da moto.
+        let phonePrefix = Self.subnetPrefix(of: phoneIP)
+        let knownPanelIPHere = lastKnownPanelIP.flatMap { ip -> String? in
+            guard let phonePrefix, ip.hasPrefix(phonePrefix) else { return nil }
+            return ip
+        }
+        let knownPrefix = hotspotConfig?.panelSubnetPrefix ?? Self.defaultPanelSubnetPrefix
+        // Prova de que o en0 está na rede do painel: faixa padrão/aprendida, entrada
+        // confirmada pelo NEHotspot, ou o próprio painel reportou um IP nesta faixa.
+        let onPanelNetwork = phoneIP.hasPrefix(knownPrefix)
+            || phoneIP == confirmedPanelNetworkPhoneIP
+            || knownPanelIPHere != nil
+        let switchedNetworkAfterOffer = didSeeCarNetworkOffer && phoneIP != en0IPAtCarNetworkOffer
+        guard onPanelNetwork || switchedNetworkAfterOffer else {
+            logOnce("motoNetOtherWiFi", "rede da moto: o iPhone está em outra rede Wi-Fi (en0=\(phoneIP)) — aguardando entrar na rede do painel\(networkName.isEmpty ? "" : " (\(networkName))")")
             return
         }
-        didOfferMotoNetBridge = true
-        lastAnnouncedMotoNetIP = phoneIP
-        FrameLogger.shared.logEvent("rede da moto: anunciando IP do celular \(phoneIP) via cmd 82 (ssid=\(ssid.isEmpty ? "(desconhecido)" : ssid))")
-        // Abre os servidores TCP ANTES do anúncio: o painel pode conectar de volta
-        // imediatamente ao processar o cmd 82.
+        guard let target = knownPanelIPHere ?? Self.gatewayGuess(forPhoneIP: phoneIP) else { return }
+        // Entrada 34 (revisão): sem prova, só chega aqui pela heurística "o IP mudou depois
+        // da oferta", que também pega um Wi-Fi qualquer (café, casa) — depois de N
+        // identity-checks sem aceite nesse IP, desiste dele (volta a tentar se o IP mudar,
+        // num Reiniciar conexão, ou quando o iOS confirmar a entrada na rede do painel).
+        if !onPanelNetwork, let attempts = motoNetHeuristicAttempts, attempts.phoneIP == phoneIP,
+           attempts.count >= Self.motoNetHeuristicMaxAttempts {
+            logOnce("motoNetGaveUp-\(phoneIP)", "rede da moto: \(attempts.count) identity-checks sem resposta em \(target) — o Wi-Fi atual (en0=\(phoneIP)) não parece ser a rede da moto; parando de tentar nele")
+            let hint = "O Wi-Fi atual (\(phoneIP)) não respondeu como a moto. Entre na rede \(networkName.isEmpty ? "da moto" : networkName) e toque em Reiniciar conexão."
+            if motoNetHint != hint { motoNetHint = hint }
+            return
+        }
+        if let last = lastMotoNetAttempt, last.phoneIP == phoneIP, last.target == target,
+           Date().timeIntervalSince(last.at) < Self.motoNetRetryInterval {
+            return
+        }
+        lastMotoNetAttempt = (phoneIP, target, Date())
+        if !onPanelNetwork {
+            let previous = motoNetHeuristicAttempts?.phoneIP == phoneIP ? (motoNetHeuristicAttempts?.count ?? 0) : 0
+            motoNetHeuristicAttempts = (phoneIP, previous + 1)
+        }
+        FrameLogger.shared.logEvent("rede da moto: iPhone na rede do painel (en0=\(phoneIP)) — identity-check direto em \(target):10930 (connectByAp do app oficial, sem cmd 82)")
+        motoNetHint = "iPhone na rede da moto (\(phoneIP)) — ligando o espelhamento…"
+        // Abre os servidores TCP ANTES: o painel disca de volta logo após aceitar a identidade.
         MirrorStreamListener.shared.start()
-        send(apInfoFrame)
-        // Fallback do identity-check: o fluxo canônico é o painel responder com cmd 83
-        // (IP dele) e aí conectamos na 10930. Se em 2.5s não vier, chuta o gateway da
-        // faixa do celular (no AP do painel, o gateway É o painel — historicamente
-        // 192.168.13.1).
-        motoNetIdentityFallbackTimer?.invalidate()
-        motoNetIdentityFallbackTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: false) { [weak self] _ in
-            Task { @MainActor in
-                guard let self else { return }
-                guard self.lastKnownPanelIP == nil else { return } // cmd 83 já chegou
-                var octets = phoneIP.split(separator: ".").map(String.init)
-                guard octets.count == 4 else { return }
-                octets[3] = "1"
-                let guessedIP = octets.joined(separator: ".")
-                FrameLogger.shared.logEvent("rede da moto: cmd 83 não chegou em 2.5s — tentando identity-check no gateway presumido \(guessedIP):10930")
-                self.mirrorBridge.connect(toPanelIP: guessedIP)
+        mirrorBridge.connect(toPanelIP: target, requireWiFi: true)
+    }
+
+    /// Entrada 34 — reação a cada resposta do cmd 80 ("build net", ver
+    /// `ECPHandshake.BuildNetStatus`). Antes só o status 2 virava "conectado"; no fluxo da
+    /// rede da moto o painel responde 1 (oferece a rede dele) e depois 0 (rede montada) —
+    /// o app ficaria em "Autenticando…" pra sempre. Qualquer status >= 0 = autenticado.
+    private func handleBuildNetStatus(_ status: ECPHandshake.HandshakeStatus) {
+        let mode = hotspotConfig?.bridgeMode ?? .motoNet
+        if status.isAuthenticated {
+            if state != .connected { state = .connected }
+            // Autenticação fechada = é o painel de verdade — guarda o identificador pra
+            // conexão pendente das próximas reconexões (e o nome anunciado, 2ª revisão).
+            if let peripheral = panelPeripheral {
+                if knownPanelIdentifier != peripheral.identifier {
+                    knownPanelIdentifier = peripheral.identifier
+                    FrameLogger.shared.logEvent("reconexão: painel memorizado pra conexão pendente (funciona com o celular bloqueado)")
+                }
+                // Só nome no formato anunciado (`WSB_EC_…`) — depois de conectar o
+                // `peripheral.name` pode virar o nome GAP do chip, que o scan não vê.
+                if let name = [lastDiscoveredPanelName, peripheral.name].compactMap({ $0 }).first(where: { $0.hasPrefix(Self.expectedNamePrefix) }),
+                   knownPanelName != name {
+                    knownPanelName = name
+                    FrameLogger.shared.logEvent("reconexão: nome do painel memorizado: \(name)")
+                }
             }
         }
+        switch status.buildNet {
+        case .authPending:
+            if mode == .motoNet, let config = hotspotConfig, config.hasPanelNetwork {
+                // Entrada 33: com credenciais salvas de sessão anterior, tenta entrar na
+                // rede do painel já no status -1 — se o iOS já tem a config aceita, o
+                // apply é silencioso e instantâneo.
+                joinPanelWifiIfNeeded(ssid: config.panelSSID, pwd: config.panelPassword)
+            }
+        case .carProvidesNetwork:
+            if let carNetInfo = status.carNetDeviceInfo {
+                if !didSeeCarNetworkOffer {
+                    didSeeCarNetworkOffer = true
+                    en0IPAtCarNetworkOffer = NetworkDiagnostics.currentWiFiIPv4()
+                    // Entrada 34 (revisão): a 1ª oferta da sessão = a rede do painel está no
+                    // ar AGORA — a espera de 30s de uma falha anterior (ex.: a tentativa
+                    // especulativa do status -1, feita antes de a rede subir) não vale aqui.
+                    panelWifiJoinRetryNotBefore = nil
+                    FrameLogger.shared.logEvent("painel OFERECEU a rede própria (status 1): ssid=\(carNetInfo.ssid) — modo \(mode.label)")
+                    if mode == .motoNet {
+                        motoNetHint = "A moto ofereceu a rede \(carNetInfo.ssid) — aceite o aviso \"Deseja conectar?\" do iPhone."
+                    }
+                }
+                lastCarNetInfo = carNetInfo
+                hotspotConfig?.rememberPanelNetwork(ssid: carNetInfo.ssid, password: carNetInfo.pwd)
+                joinPanelWifiIfNeeded(ssid: carNetInfo.ssid, pwd: carNetInfo.pwd)
+            }
+            connectOverMotoNetIfPossible()
+        case .usePhoneAP:
+            offerWifiBridgeIfNeeded()   // modo hotspot: manda as credenciais do Hotspot (cmd 82)
+            if mode == .motoNet {
+                logOnce("motoNetGotStatus2", "rede da moto: o painel pediu o hotspot do CELULAR (status 2) mesmo com phoneType=iPhone — ele ainda não ofereceu a rede própria")
+                if motoNetHint == nil {
+                    motoNetHint = "A moto está pedindo o hotspot do celular em vez de oferecer a rede dela. Desligue o Hotspot Pessoal e toque em Reiniciar conexão; se continuar, use o modo Hotspot Pessoal."
+                }
+                // Cobre o caso do iPhone já estar na rede do painel (entrou à mão / lembrada).
+                connectOverMotoNetIfPossible()
+            }
+        case .succeed:
+            logOnce("buildNetSucceed", "painel: rede montada (status 0)")
+            connectOverMotoNetIfPossible()
+        case .authFail:
+            logOnce("authFail", "painel RECUSOU a autenticação (status -2)")
+        case .none:
+            logOnce("unknownStatus\(status.status)", "painel: status \(status.status) desconhecido no cmd 80")
+        }
+    }
+
+    /// "192.168.13.20" → "192.168.13." (faixa /24).
+    private static func subnetPrefix(of ip: String) -> String? {
+        let octets = ip.split(separator: ".")
+        guard octets.count == 4 else { return nil }
+        return octets.prefix(3).joined(separator: ".") + "."
+    }
+
+    /// "192.168.13.20" → "192.168.13.1" (no AP do painel o gateway é o próprio painel).
+    private static func gatewayGuess(forPhoneIP phoneIP: String) -> String? {
+        subnetPrefix(of: phoneIP).map { $0 + "1" }
+    }
+
+    /// Entrada 34: identity-check ACEITO (qualquer modo) — guarda o IP do painel pra
+    /// recuperação leve (`reconnectMirrorBridge`) e, no modo rede da moto, aprende a faixa
+    /// da rede do painel pras próximas sessões.
+    private func handleIdentityAccepted(panelIP: String) {
+        // 2ª revisão: sempre o IP do ÚLTIMO aceite (antes só se vazio — um cmd 83 antigo com
+        // 172.20.10.x ficava e a recuperação leve batia no IP errado).
+        lastKnownPanelIP = panelIP
+        motoNetHeuristicAttempts = nil
+        guard hotspotConfig?.bridgeMode == .motoNet else { return }
+        if panelIP.hasPrefix("172.20.10.") {
+            motoNetHint = "Espelhamento ativo, mas pelo Hotspot Pessoal (o painel entrou nele). Pra usar a rede da moto: desligue o Hotspot Pessoal e toque em Reiniciar conexão."
+            return
+        }
+        hotspotConfig?.rememberPanelSubnet(fromPanelIP: panelIP)
+        motoNetHint = "Espelhamento pela rede da moto ativo ✅"
+        FrameLogger.shared.logEvent("rede da moto: identity-check ACEITO pelo painel em \(panelIP) — esperando ele discar nas 10920/21/22")
+    }
+
+    /// Loga `text` só na primeira vez por sessão de conexão (chave `key`).
+    private func logOnce(_ key: String, _ text: String) {
+        guard !loggedOnceKeys.contains(key) else { return }
+        loggedOnceKeys.insert(key)
+        FrameLogger.shared.logEvent(text)
     }
 
     /// Descoberto em 2026-09-08 (teste de campo + captura do app oficial fazendo
@@ -682,12 +1111,23 @@ public final class BLEManager: NSObject, ObservableObject {
         // o próprio hotspot que o painel deveria usar.
         guard hotspotConfig?.bridgeMode == .motoNet else { return }
         guard !ssid.isEmpty, !pwd.isEmpty else { return }
+        // Entrada 34: já está na rede do painel (IP na faixa conhecida, ou confirmado pelo
+        // iOS nesta sessão) → não pede de novo.
+        if let phoneIP = NetworkDiagnostics.currentWiFiIPv4(),
+           phoneIP.hasPrefix(hotspotConfig?.panelSubnetPrefix ?? Self.defaultPanelSubnetPrefix)
+            || phoneIP == confirmedPanelNetworkPhoneIP {
+            return
+        }
+        let sameAsLastAttempt = ssid == lastAttemptedPanelJoin?.ssid && pwd == lastAttemptedPanelJoin?.pwd
+        // Entrada 34 (revisão): a espera de 30s pós-falha vale só pra MESMA credencial —
+        // credencial nova (ex.: status 1 trouxe senha diferente da salva) tenta na hora.
+        if sameAsLastAttempt, let notBefore = panelWifiJoinRetryNotBefore, Date() < notBefore { return }
         if didAttemptPanelWifiJoin {
             // Mesmas credenciais da última tentativa → no-op (inclui o caso code 7,
             // "Não conectar": não re-perguntar a cada poll). Credenciais NOVAS (ex.:
             // painel trocou a senha e o status 1 trouxe a fresca) → remove a config
             // antiga do iOS (senha obsoleta persistida) e tenta de novo.
-            guard ssid != lastAttemptedPanelJoin?.ssid || pwd != lastAttemptedPanelJoin?.pwd else { return }
+            guard !sameAsLastAttempt else { return }
             // Remove pela última tentada (cobre troca de SSID, não só de senha); se
             // igual à nova, dá no mesmo.
             NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: lastAttemptedPanelJoin?.ssid ?? ssid)
@@ -695,6 +1135,8 @@ public final class BLEManager: NSObject, ObservableObject {
         }
         didAttemptPanelWifiJoin = true
         lastAttemptedPanelJoin = (ssid, pwd)
+        panelJoinStartedBeforeOffer = !didSeeCarNetworkOffer
+        let ipBeforeJoin = NetworkDiagnostics.currentWiFiIPv4()
         // Diagnóstico (entrada 33): SSIDs que o iOS já tem configurados via NEHotspot.
         // Se o usuário já aceitou o prompt numa sessão anterior, o SSID aparece aqui e
         // o apply abaixo é silencioso (sem novo prompt) — é assim que o app oficial
@@ -704,12 +1146,13 @@ public final class BLEManager: NSObject, ObservableObject {
                 FrameLogger.shared.logEvent("NEHotspot: SSIDs já configurados: \(ssids.isEmpty ? "(nenhum)" : ssids.joined(separator: ", "))")
             }
         }
-        FrameLogger.shared.logEvent("tentando entrar no AP do painel: ssid=\(ssid) (rede oculta, hidden=true)")
+        FrameLogger.shared.logEvent("tentando entrar no AP do painel: ssid=\(ssid) (NEHotspot, hidden=true)")
         let configuration = NEHotspotConfiguration(ssid: ssid, passphrase: pwd, isWEP: false)
         configuration.joinOnce = false
-        // Entrada 33: o AP do painel é REDE OCULTA — não aparece na lista de WiFi do
-        // iPhone (relato do 29º teste). Sem esta flag o iOS procura o SSID só no scan
-        // público (beacon), não acha e falha; com ela faz probe dirigido pelo nome.
+        // Entrada 33: `hidden = true` faz o iOS procurar o SSID por probe dirigido, o que
+        // funciona com rede oculta OU visível. (Entrada 34: a rede "não aparecia na lista"
+        // provavelmente porque nem estava no ar — anunciando-se como Android, o celular
+        // fazia o painel ficar no modo "use o hotspot do celular" e não subir o AP dele.)
         // O prompt do sistema "Deseja conectar-se à rede Wi-Fi ...?" é o consent do
         // próprio NEHotspotConfiguration — a mesma UX do app oficial descrita pelo
         // usuário ("me pergunta se desejo conectar e já conecta sozinho").
@@ -731,23 +1174,48 @@ public final class BLEManager: NSObject, ObservableObject {
                     let isHotspotDomain = nsError.domain == NEHotspotConfigurationErrorDomain
                     if isHotspotDomain, nsError.code == 13 {
                         FrameLogger.shared.logEvent("já estava no AP do painel (\(ssid)) — alreadyAssociated (code 13)")
-                        self?.offerMotoNetBridgeIfNeeded()
+                        self?.panelNetworkJoinConfirmation = (ipBeforeJoin, true)
+                        self?.connectOverMotoNetIfPossible()
                         return
                     }
                     FrameLogger.shared.logEvent("FALHA ao entrar no AP do painel (\(ssid)): \(error.localizedDescription) [domain=\(nsError.domain) code=\(nsError.code)]")
                     // 7 (userDenied) = usuário tocou "Não conectar" no prompt → NÃO
                     // reseta a flag (senão o prompt voltaria a cada ~3s, no ritmo do
                     // polling do cmd 80). Fica pro fallback manual nesta sessão.
-                    if isHotspotDomain, nsError.code == 7 { return }
-                    // Demais erros (ex.: 8 internal): deixa tentar de novo no próximo
-                    // cmd 80, já que essa tentativa não teve sucesso.
+                    if isHotspotDomain, nsError.code == 7 {
+                        self?.motoNetHint = "Você recusou entrar na rede \(ssid). Pra tentar de novo: Reiniciar conexão — ou entre manualmente em Ajustes → Wi-Fi."
+                        return
+                    }
+                    if isHotspotDomain, nsError.code == 8 {
+                        // Entrada 34: code 8 ("internal") foi o resultado de TODAS as
+                        // tentativas de setembro — típico de app sem a entitlement
+                        // HotspotConfiguration na assinatura (o IPA do CI saía sem
+                        // assinatura nenhuma, então o Sideloadly não tinha como saber dela;
+                        // a partir da 0.34 o CI embute as entitlements). Caminho garantido:
+                        // entrar uma vez à mão — o iOS lembra e reentra sozinho depois.
+                        self?.motoNetHint = "O iOS bloqueou a conexão automática (code 8). Entre uma vez à mão: Ajustes → Wi-Fi → Outra… → Nome \(ssid), Segurança WPA2/WPA3, Senha abaixo. O iPhone lembra e entra sozinho nas próximas vezes."
+                    }
+                    // Demais erros (ex.: 8 internal): tenta de novo — mas no máximo a cada
+                    // 30s (antes era a cada cmd 80, ~3s: 33 falhas seguidas no 7º teste).
+                    // 2ª revisão: exceto se a tentativa que falhou começou ANTES da 1ª oferta
+                    // (a especulativa do status -1, talvez com a rede nem no ar) e a oferta já
+                    // chegou — aí a próxima oferta tenta na hora.
+                    let startedBeforeOffer = self?.panelJoinStartedBeforeOffer ?? false
+                    let offerSeen = self?.didSeeCarNetworkOffer ?? false
+                    if startedBeforeOffer && offerSeen {
+                        FrameLogger.shared.logEvent("a tentativa que falhou começou antes de a moto oferecer a rede — a próxima oferta tenta de novo na hora")
+                        self?.panelWifiJoinRetryNotBefore = nil
+                    } else {
+                        self?.panelWifiJoinRetryNotBefore = Date().addingTimeInterval(30)
+                    }
                     self?.didAttemptPanelWifiJoin = false
                 } else {
                     FrameLogger.shared.logEvent("entrou (ou já estava) no AP do painel: \(ssid)")
-                    // Entrada 33: o DHCP no AP novo pode demorar uns segundos — chama já
-                    // (se o en0 ainda não tem IP, só loga "aguardando"; o próximo cmd 80
-                    // do polling reanuncia sozinho quando o IP aparecer).
-                    self?.offerMotoNetBridgeIfNeeded()
+                    self?.motoNetHint = "Entrou na rede da moto (\(ssid)) — aguardando IP…"
+                    self?.panelNetworkJoinConfirmation = (ipBeforeJoin, false)
+                    // O DHCP no AP novo pode demorar uns segundos — chama já; se o en0 ainda
+                    // não tem IP, o próximo cmd 80 do polling tenta de novo.
+                    self?.connectOverMotoNetIfPossible()
                 }
             }
         }
@@ -819,12 +1287,36 @@ public final class BLEManager: NSObject, ObservableObject {
 
 extension BLEManager: CBCentralManagerDelegate {
     public nonisolated func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        let newState = central.state
         Task { @MainActor in
-            FrameLogger.shared.logEvent("Bluetooth central state: \(central.state.rawValue)")
-            if central.state == .poweredOn {
-                // pronto pra escanear quando a UI chamar startScan()
+            FrameLogger.shared.logEvent("Bluetooth central state: \(newState.rawValue)")
+            if newState == .poweredOn {
+                // Na abertura do app: pronto pra escanear quando a UI chamar startScan().
+                // Entrada 34 (revisão): se o Bluetooth VOLTOU (reset do iOS, liga/desliga na
+                // Central de Controle) depois de uma sessão, recomeça sozinho — antes ficava
+                // em "Bluetooth indisponível" até tocar Conectar (com o celular bloqueado:
+                // nunca mais voltava).
+                if case .disconnected = state, !userInitiatedDisconnect, !isFullResetInProgress {
+                    FrameLogger.shared.logEvent("Bluetooth voltou — recomeçando a procura pelo painel")
+                    startScan()
+                }
             } else {
-                state = .disconnected(reason: "Bluetooth indisponível (\(central.state.rawValue))")
+                // Bluetooth desligado/reset invalida qualquer conexão pendente (entrada 34) e
+                // o periférico atual — o iOS não garante `didDisconnectPeripheral` aqui.
+                hasPendingKnownConnect = false
+                pendingRearmTimer?.invalidate()
+                pendingRearmTimer = nil
+                cancelConnectWatchdog()
+                handshakeTimerSource?.cancel()
+                handshakeTimerSource = nil
+                writeCharacteristic = nil
+                panelPeripheral = nil
+                if !userInitiatedDisconnect, MirrorStreamListener.shared.isMirrorSessionAlive {
+                    // Mesma regra do `didDisconnectPeripheral`: vídeo segue pelo WiFi.
+                    state = .connectedMirrorOnly
+                } else {
+                    state = .disconnected(reason: "Bluetooth indisponível (\(newState.rawValue))")
+                }
             }
         }
     }
@@ -832,11 +1324,16 @@ extension BLEManager: CBCentralManagerDelegate {
     public nonisolated func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral,
                                             advertisementData: [String: Any], rssi RSSI: NSNumber) {
         let name = (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? peripheral.name
-        // Se chegou aqui via scan com filtro (fase 1, [advertisedServiceUUID]), já é um
-        // match garantido pelo próprio CoreBluetooth. Se chegou via scan sem filtro
-        // (fase 2, fallback), só aceitamos se o nome bater com o prefixo esperado —
-        // senão ficaríamos conectando em qualquer periférico BLE por perto.
+        // Entrada 34 (revisão): o aceite sai do CONTEÚDO do anúncio, lido aqui na entrega —
+        // UUID 6967 anunciado (o que a fase 1 com filtro garante), nome `WSB_EC_` (fase 2,
+        // sem filtro) ou o painel memorizado. Antes dependia da flag `isUUIDFilteredScan`
+        // lida DEPOIS, no MainActor: a flag vira "com filtro" com descobertas da fase sem
+        // filtro ainda na fila do BLE, e qualquer fone/relógio por perto virava "match".
+        let advertisedServices = ((advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID]) ?? [])
+            + ((advertisementData[CBAdvertisementDataOverflowServiceUUIDsKey] as? [CBUUID]) ?? [])
+        let matchedByService = advertisedServices.contains(Self.advertisedServiceUUID)
         let matchedByName = name?.hasPrefix(Self.expectedNamePrefix) ?? false
+        let identifier = peripheral.identifier
         Task { @MainActor in
             guard !didFindPeripheral else { return }
             // Defesa extra além do `stopScan()` em `disconnect()` (ver comentário lá) — um
@@ -844,26 +1341,61 @@ extension BLEManager: CBCentralManagerDelegate {
             // em que `disconnect()` roda, então checar a flag aqui de novo garante que nenhuma
             // reconexão comece depois que o usuário pediu pra desconectar.
             guard !userInitiatedDisconnect else { return }
-            let accepted = isUUIDFilteredScan || matchedByName
+            // É o painel memorizado: mesmo identificador do iOS, ou mesmo nome anunciado
+            // (`WSB_EC_` + fim do MAC — cobre o identificador que mudou, 2ª revisão).
+            let isKnownPanel = identifier == knownPanelIdentifier || (name != nil && name == knownPanelName)
+            let accepted = matchedByService || matchedByName || isKnownPanel
             FrameLogger.shared.logDiscovery(name: name, rssi: RSSI.intValue, matchedFilter: accepted)
             guard accepted else { return }
-            didFindPeripheral = true
-            fallbackScanTimer?.invalidate()
-            fallbackScanTimer = nil
-            scanEscalationTimer?.invalidate()
-            scanEscalationTimer = nil
-            centralManager.stopScan()
+            // Entrada 34 (revisão): com painel memorizado, OUTRO painel (moto de um amigo
+            // num rolê) é ignorado — antes o app largava a conexão pendente com o painel do
+            // usuário, conectava no do amigo e ainda o memorizava. Pra trocar de painel de
+            // verdade: botão "Esquecer painel memorizado".
+            if hasKnownPanel && !isKnownPanel {
+                logOnce("otherPanel-\(identifier.uuidString)", "scan: outro painel por perto (\(name ?? "sem nome")) IGNORADO — o app só conecta no painel memorizado\(knownPanelName.map { " (\($0))" } ?? "") (pra trocar: Esquecer painel memorizado)")
+                if ignoredOtherPanelName == nil { ignoredOtherPanelName = name ?? "painel sem nome" }
+                return
+            }
+            stopScanAndScanTimers()
+            state = .connecting
+            lastDiscoveredPanelName = name
+            // Só decide com o app ativo (em background o connect não expira — ver o watchdog).
+            armConnectWatchdog(phase: "conexão BLE depois do scan", onlyInForeground: true)
+            // Entrada 34: o scan achou o MESMO painel da conexão pendente → ela conecta
+            // sozinha (o painel está anunciando agora); não duplica o connect.
+            if hasPendingKnownConnect, panelPeripheral?.identifier == identifier { return }
             panelPeripheral = peripheral
             peripheral.delegate = self
-            state = .connecting
             centralManager.connect(peripheral, options: nil)
         }
     }
 
     public nonisolated func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         Task { @MainActor in
-            FrameLogger.shared.logEvent("conectou no periférico BLE (nível CoreBluetooth, antes do GATT/handshake)")
+            // Entrada 34: conexão de um periférico que deixou de ser o alvo (ex.: pendente
+            // antiga que venceu a corrida com o cancelamento) — derruba e ignora.
+            guard panelPeripheral?.identifier == peripheral.identifier else {
+                FrameLogger.shared.logEvent("conectou num periférico que não é mais o alvo — cancelando")
+                centralManager.cancelPeripheralConnection(peripheral)
+                return
+            }
+            // Corrida com o "Desconectar" do usuário: a pendente pode completar no mesmo
+            // instante do cancelamento — respeita a intenção do usuário.
+            guard !userInitiatedDisconnect else {
+                centralManager.cancelPeripheralConnection(peripheral)
+                return
+            }
+            let viaPendingConnect = hasPendingKnownConnect
+            hasPendingKnownConnect = false
+            pendingConnectFailures = 0
+            ignoredOtherPanelName = nil
+            if state == .scanning {
+                // A conexão pendente venceu o scan (caso típico com o celular bloqueado).
+                stopScanAndScanTimers()
+            }
+            FrameLogger.shared.logEvent("conectou no periférico BLE (nível CoreBluetooth, antes do GATT/handshake)\(viaPendingConnect ? " — via conexão pendente com o painel conhecido" : "")")
             state = .discoveringServices
+            armConnectWatchdog(phase: "descoberta do serviço GATT b360")
             peripheral.discoverServices([Self.serviceUUID])
         }
     }
@@ -874,7 +1406,25 @@ extension BLEManager: CBCentralManagerDelegate {
     public nonisolated func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
         Task { @MainActor in
             FrameLogger.shared.logEvent("FALHA ao conectar no periférico: \(error?.localizedDescription ?? "sem detalhe")")
+            guard panelPeripheral?.identifier == peripheral.identifier else { return }
+            let wasPending = hasPendingKnownConnect
+            hasPendingKnownConnect = false
+            panelPeripheral = nil
+            writeCharacteristic = nil
+            cancelConnectWatchdog()
+            guard !userInitiatedDisconnect else { return }
+            // Entrada 34 (revisão): falhou a conexão PENDENTE com o scan ainda rodando — o
+            // scan segue; só rearma a pendente, com respiro crescente (uma falha persistente
+            // não pode virar um ciclo que acorda o app a cada 2s). Antes ia pra
+            // `.disconnected` + auto-reconnect, que corria com o scan ainda vivo.
+            if wasPending, state == .scanning {
+                schedulePendingConnectRearm()
+                return
+            }
             state = .disconnected(reason: error?.localizedDescription ?? "falha ao conectar")
+            // Entrada 34: antes o app parava aqui pra sempre (nenhum retry) — com o
+            // celular bloqueado isso era outra forma de nunca mais voltar.
+            scheduleAutoReconnect()
         }
     }
 
@@ -896,7 +1446,18 @@ extension BLEManager: CBCentralManagerDelegate {
             let nsError = error as NSError?
             let reason = nsError.map { "\($0.localizedDescription) [domain=\($0.domain) code=\($0.code)]" }
                 ?? "desconexão local/esperada (error==nil — CoreBluetooth não deu detalhe)"
+            // Entrada 34: callback de um periférico que já não é o atual — o cancelamento
+            // do reset completo (que zera `panelPeripheral` na hora) ou uma conexão
+            // pendente obsoleta abandonada. Só registra: quem recomeça é o próprio reset
+            // (rearme de 3s) ou o alvo novo. Antes este caminho agendava um auto-reconnect
+            // em cima do rearme (dois scans em 1s no log de 29/09).
+            guard panelPeripheral?.identifier == peripheral.identifier else {
+                FrameLogger.shared.logEvent("DESCONECTOU (periférico que não é mais o atual — reset/troca de alvo): \(reason)")
+                return
+            }
             FrameLogger.shared.logEvent("DESCONECTOU do painel: \(reason)")
+            hasPendingKnownConnect = false
+            cancelConnectWatchdog()
             handshakeTimerSource?.cancel()
             handshakeTimerSource = nil
             writeCharacteristic = nil
@@ -924,15 +1485,7 @@ extension BLEManager: CBCentralManagerDelegate {
             // vídeo) quanto qualquer outra queda espúria, sem depender do usuário mexer no
             // celular no meio do teste.
             guard !userInitiatedDisconnect else { return }
-            autoReconnectCount += 1
-            FrameLogger.shared.logEvent("auto-reconnect #\(autoReconnectCount) agendado em 2s")
-            reconnectTimer?.invalidate()
-            reconnectTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: false) { [weak self] _ in
-                Task { @MainActor in
-                    guard let self, !self.userInitiatedDisconnect else { return }
-                    self.startScan()
-                }
-            }
+            scheduleAutoReconnect()
         }
     }
 }
@@ -947,8 +1500,12 @@ extension BLEManager: CBPeripheralDelegate {
 
     public nonisolated func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
         guard let characteristics = service.characteristics else { return }
+        let identifier = peripheral.identifier
         for characteristic in characteristics where characteristic.uuid == Self.characteristicUUID {
             Task { @MainActor in
+                // 2ª revisão: callback de uma tentativa já abandonada (watchdog/reset) não
+                // mexe na tentativa atual.
+                guard panelPeripheral?.identifier == identifier else { return }
                 writeCharacteristic = characteristic
             }
             peripheral.setNotifyValue(true, for: characteristic)
@@ -957,10 +1514,31 @@ extension BLEManager: CBPeripheralDelegate {
 
     public nonisolated func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
         guard error == nil, characteristic.isNotifying else { return }
+        let identifier = peripheral.identifier
         Task { @MainActor in
+            // 2ª revisão: só vale pra tentativa ATUAL e na fase certa — um callback atrasado
+            // de uma tentativa que o watchdog/reset já derrubou punha `.handshaking` e ligava
+            // o keepalive sem periférico ("Autenticando…" pra sempre, sem auto-reconnect).
+            guard panelPeripheral?.identifier == identifier, state == .discoveringServices else {
+                FrameLogger.shared.logEvent("notificação GATT ignorada — tentativa abandonada ou fora de fase (estado \(state))")
+                return
+            }
+            // GATT pronto — daqui em diante quem manda é o cmd 80 (sem watchdog: o painel
+            // pode ficar em "autenticando" (-1) o tempo que precisar).
+            cancelConnectWatchdog()
             state = .handshaking
-            // primeiro frame da sessão real: identificação do cliente
-            if let info = try? ECPHandshake.buildClientInfo(phoneID: phoneID) {
+            // primeiro frame da sessão real: identificação do cliente.
+            // Entrada 34: o phoneType decide que rede o painel monta (ver
+            // `ECPHandshake.PhoneType`/`BuildNetStatus`): Android (0, o valor copiado da
+            // captura Android desde o início) → o painel pede o hotspot do celular (status
+            // 2); iPhone (1) → o painel oferece a REDE DELE (status 1 + credenciais) — é o
+            // fluxo do app oficial de iOS. Por isso o modo Rede da moto nunca engatava: o
+            // painel nunca oferecia a rede pra um "Android".
+            let phoneType: ECPHandshake.PhoneType = hotspotConfig?.bridgeMode == .motoNet ? .ios : .android
+            FrameLogger.shared.logEvent(phoneType == .ios
+                ? "cmd 48: anunciando phoneType=1 (iPhone) — modo Rede da moto: o painel deve oferecer a rede própria (status 1)"
+                : "cmd 48: anunciando phoneType=0 (Android) — modo Hotspot Pessoal: o painel deve pedir o hotspot do celular (status 2)")
+            if let info = try? ECPHandshake.buildClientInfo(phoneType: phoneType, phoneID: phoneID) {
                 send(info)
             }
             startHandshakeLoop()
@@ -979,31 +1557,7 @@ extension BLEManager: CBPeripheralDelegate {
                 if frame.command == ECPCommand.connHandshake,
                    let status = ECPHandshake.parseHandshakeStatus(frame.payload) {
                     handshakeStatus = status.status
-                    if status.status == -1, let config = hotspotConfig,
-                       config.bridgeMode == .motoNet, config.hasPanelNetwork {
-                        // Entrada 33: com credenciais salvas de sessão anterior, tenta
-                        // entrar no AP do painel já no status -1 (pendente) — não espera
-                        // o painel reofertar o AP via status 1. No 29º teste o painel
-                        // ficou preso no hotspot lembrado e o status 1 nunca veio; se o
-                        // iOS já tem a config aceita, o apply é silencioso e instantâneo.
-                        joinPanelWifiIfNeeded(ssid: config.panelSSID, pwd: config.panelPassword)
-                    }
-                    if status.status == 1, let carNetInfo = status.carNetDeviceInfo {
-                        // Entrada 32: guarda as credenciais do AP do painel (sessão +
-                        // persistido pra dica de conexão manual na UI) e, no modo rede
-                        // da moto, já tenta anunciar o IP do celular — não espera o
-                        // status 2: o app oficial fecha a ponte ANTES (é a própria
-                        // conexão na 10930 que leva o painel ao status 2).
-                        lastCarNetInfo = carNetInfo
-                        hotspotConfig?.rememberPanelNetwork(ssid: carNetInfo.ssid, password: carNetInfo.pwd)
-                        joinPanelWifiIfNeeded(ssid: carNetInfo.ssid, pwd: carNetInfo.pwd)
-                        offerMotoNetBridgeIfNeeded()
-                    }
-                    if status.status == 2 {
-                        state = .connected
-                        offerWifiBridgeIfNeeded()      // modo hotspot (fluxo antigo)
-                        offerMotoNetBridgeIfNeeded()   // modo rede da moto (reanúncio se IP mudou / status pulou o 1)
-                    }
+                    handleBuildNetStatus(status)
                 }
                 if frame.command == ECPCommand.networkInterfaceReport,
                    let ifaces = ECPWifiBridge.parseNetworkInterfaceReport(frame.payload),
@@ -1012,14 +1566,18 @@ extension BLEManager: CBPeripheralDelegate {
                     // `reconnectMirrorBridge()` recuperar uma queda de mirror sem esperar
                     // um novo cmd 83 do painel.
                     lastKnownPanelIP = ip
-                    // Entrada 32: o cmd 83 chegou — cancela o fallback de "chutar o
-                    // gateway" do modo rede da moto (fluxo canônico venceu).
-                    motoNetIdentityFallbackTimer?.invalidate()
-                    motoNetIdentityFallbackTimer = nil
+                    let motoNet = hotspotConfig?.bridgeMode == .motoNet
+                    if motoNet, ip.hasPrefix("172.20.10.") {
+                        // Entrada 34: no modo rede da moto o painel entrou no Hotspot
+                        // Pessoal (credencial lembrada de sessões antigas) — o espelhamento
+                        // sobe mesmo assim, mas pelo caminho frágil.
+                        logOnce("panelOnHotspot", "rede da moto: ATENÇÃO o painel entrou no Hotspot Pessoal do iPhone (\(ip)) em vez de oferecer a rede dele — desligue o Hotspot Pessoal e reinicie a conexão pra usar a rede da moto")
+                        motoNetHint = "O painel entrou no seu Hotspot Pessoal. Pra usar a rede da moto: desligue o Hotspot Pessoal e toque em Reiniciar conexão."
+                    }
                     // Abre 10920/10921/10922 ANTES do identity check terminar — ver
                     // MirrorStreamListener.swift e ESTADO_DO_PROJETO.md seção 7.2.
                     MirrorStreamListener.shared.start()
-                    mirrorBridge.connect(toPanelIP: ip)
+                    mirrorBridge.connect(toPanelIP: ip, requireWiFi: motoNet && !ip.hasPrefix("172.20.10."))
                 }
                 if frame.command == ECPCommand.deviceAuthAnnounce {
                     // 2026-09-10: logar supportFunction (bitmask, offset 68-71) — nunca lido

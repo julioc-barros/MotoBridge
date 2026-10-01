@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import UIKit
 import MotoBridgeProtocol
 
 /// Logger de diagnóstico: guarda um histórico dos frames ECP trocados com o painel
@@ -72,7 +73,11 @@ public final class FrameLogger: ObservableObject {
         guard let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
         let stamp = ISO8601DateFormatter().string(from: startedAt).replacingOccurrences(of: ":", with: "-")
         let url = dir.appendingPathComponent("motobridge_log_\(stamp).txt")
-        let header = "MotoBridge — log de frames ECP (contínuo, sem cap)\nSessão iniciada: \(startedAt)\n\n"
+        // Entrada 34: build + versão + iOS no cabeçalho — no log de 29/09 não dava pra
+        // saber se o celular rodava a 0.33 (modo "Rede da moto") ou um build anterior.
+        let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "?"
+        let device = UIDevice.current
+        let header = "MotoBridge — log de frames ECP (contínuo, sem cap)\nSessão iniciada: \(startedAt)\nBuild: \(AppBuildInfo.label) (versão \(version)) · \(device.model) iOS \(device.systemVersion)\n\(ProvisioningInfo.summary())\n\n"
         if FileManager.default.createFile(atPath: url.path, contents: header.data(using: .utf8)),
            let handle = try? FileHandle(forWritingTo: url) {
             _ = try? handle.seekToEnd()

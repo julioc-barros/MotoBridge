@@ -23,7 +23,7 @@ targets:
         # Entrada 30: versão de marketing acompanha a entrada do changelog (0.<entrada>.0)
         # pra dar um segundo lugar de conferência (TestFlight) além do rótulo em
         # AppBuildInfo (ContentView.swift) — que é o principal, visível na aba Conexão.
-        MARKETING_VERSION: "0.33.0"
+        MARKETING_VERSION: "0.34.0"
         CURRENT_PROJECT_VERSION: "1"
         SWIFT_VERSION: "5.9"
         TARGETED_DEVICE_FAMILY: "1" # só iPhone

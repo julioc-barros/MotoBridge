@@ -7,6 +7,17 @@ import CoreImage
 import Metal
 import UIKit
 
+/// Entrada 34: cadência do modo sintético (celular bloqueado) — fonte ÚNICA pro timer do
+/// `MapFrameSource` e pro rate control do encoder (que precisa saber o fps real pra
+/// repartir o bitrate entre os frames; ver `feedSyntheticFrame`). Fora da classe
+/// `@MainActor` de propósito: constantes puras, sem isolamento.
+enum SyntheticVideo {
+    static let fps = 5
+    static let frameInterval: TimeInterval = 1.0 / Double(fps)
+    /// IDR periódico no modo sintético: 1 a cada 2s (10 frames) — P-frames no meio.
+    static let keyFrameIntervalSeconds: Double = 2.0
+}
+
 /// Pipeline de captura+codificação de vídeo H264 REAL pra alimentar a porta 10920 (ver
 /// `MirrorStreamListener.swift` e `ESTADO_DO_PROJETO.md` seção 7.6). Usa ReplayKit em modo
 /// "captura in-app" (`RPScreenRecorder.startCapture`, SEM Broadcast Upload Extension — grava
@@ -104,6 +115,35 @@ final class MirrorVideoPipeline {
     /// background); só serve pra `encode(pixelBuffer:...)` ignorar o que (raramente)
     /// ainda chegar dela e pra `feedSyntheticFrame` saber que tem permissão de codificar.
     private var usingSyntheticSource = false
+
+    /// Entrada 34: o `MapFrameSource` consulta isto antes de gastar CPU renderizando — no
+    /// log de 29/09 ele desenhou 8.432 frames (~30 min, 5fps) com a sessão de mirror MORTA
+    /// desde o 2º minuto: cada frame era jogado fora pelo guard de `feedSyntheticFrame`.
+    var isAcceptingSyntheticFrames: Bool {
+        isRunning && usingSyntheticSource && compressionSession != nil
+    }
+
+    /// Entrada 34: depois de `requestKeyframe`, descarta P-frames ainda em voo no encoder
+    /// até o IDR forçado sair — o decoder novo do painel não tem referência pra eles.
+    private var awaitingRequestedKeyframe = false
+
+    /// Entrada 34 — ver `handleForeground()`: momento da última ida REAL pra background
+    /// e do último start da captura, pra distinguir "voltou do background" (ReplayKit
+    /// precisa reiniciar) de "didBecomeActive por um alerta/prompt do sistema" (o app nem
+    /// saiu da tela — a captura segue entregando frames e reiniciar só cria um buraco).
+    private var lastBackgroundAt: Date?
+    private var captureStartedAt: Date?
+    /// Último buffer recebido do ReplayKit (antes do throttle de FPS) — prova de vida da
+    /// captura no `handleForeground()`.
+    private var lastReplayKitBufferAt: Date?
+    /// Entrada 34 (revisão): `true` do instante em que o `recorder.startCapture` é CHAMADO
+    /// até `stop()`/falha do start — diferente de `captureConfirmedStarted`, que só liga
+    /// quando o completion confirma. No prompt "Permitir gravar a tela?" do próprio
+    /// ReplayKit, o `didBecomeActive` chega quando o alerta fecha, ANTES dessa confirmação:
+    /// com `captureConfirmedStarted` o `handleForeground()` reiniciava a captura na hora
+    /// (o buraco que a entrada 34 queria evitar).
+    private var replayKitRequested = false
+    private var backgroundObserver: NSObjectProtocol?
     /// Dimensões negociadas, expostas read-only pra `MapFrameSource` gerar snapshots do
     /// tamanho certo sem duplicar esse estado.
     var currentTargetWidth: Int { targetWidth }
@@ -204,16 +244,67 @@ final class MirrorVideoPipeline {
                 self?.handleForeground()
             }
         }
+        backgroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.lastBackgroundAt = Date()
+            }
+        }
     }
 
     /// Ver comentário de `foregroundObserver`. Reinicia a captura ReplayKit do zero quando o
     /// app volta pro foreground com uma sessão de mirror supostamente ativa, já que a captura
-    /// in-app não retoma frames sozinha depois de um período em background. Espera meio
-    /// segundo antes de reiniciar pra dar tempo do `stopCapture` disparado por `stop()`
-    /// terminar no nível do OS antes de chamar `recorder.startCapture` de novo — não
-    /// confirmado em teste de campo ainda (sem compilador local), é uma mitigação best-effort
-    /// pro próximo teste, não uma correção validada.
+    /// in-app não retoma frames sozinha depois de um período em background.
+    ///
+    /// Entrada 34: `didBecomeActive` também dispara quando um ALERTA do sistema fecha sem o
+    /// app ter saído da tela (o prompt "Permitir gravar a tela?" do próprio ReplayKit, o de
+    /// localização, Central de Controle...). No log de 29/09 isso reiniciou a captura 2× em
+    /// 4s logo no começo (18:03:25 e 18:03:28), com o vídeo já fluindo — cada reinício é um
+    /// buraco na imagem e mais uma chance de cair no "estado de gravação preso" do OS. Agora:
+    /// voltou mesmo do background (ou está no modo sintético) → reinicia como antes; senão,
+    /// só reinicia se a captura não entregar nenhum buffer nos 2s seguintes.
     private func handleForeground() {
+        guard isRunning else { return }
+        var cameFromBackground = false
+        if let background = lastBackgroundAt {
+            cameFromBackground = background >= (captureStartedAt ?? .distantPast)
+        }
+        // `replayKitRequested` (revisão da entrada 34): só faz sentido "esperar pra ver" se a
+        // captura ReplayKit já foi PEDIDA ao OS — confirmada ou não (o alerta de permissão
+        // fecha antes da confirmação). Pipeline que nasceu no modo sintético (cmdType=112
+        // com o celular bloqueado) volta pro foreground sem ReplayKit nenhum — aí reinicia
+        // na hora, como antes (esperar deixaria o painel sem frame nesse meio-tempo).
+        if !usingSyntheticSource && !cameFromBackground && replayKitRequested {
+            let markedAt = Date()
+            let generation = restartGeneration
+            Task { @MainActor in
+                // 2s pra captura provar que está viva; se o start ainda nem foi confirmado
+                // (completion do startCapture pendente logo depois do alerta), mais 3s.
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard self.restartGeneration == generation, self.isRunning, !self.usingSyntheticSource else { return }
+                if !self.captureConfirmedStarted && self.lastReplayKitBufferAt == nil {
+                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                    guard self.restartGeneration == generation, self.isRunning, !self.usingSyntheticSource else { return }
+                }
+                if let last = self.lastReplayKitBufferAt, last > markedAt {
+                    FrameLogger.shared.logEvent("MirrorVideoPipeline: app ficou ativo sem ter ido pra background (alerta/prompt do sistema) e a captura segue entregando frames — reinício do ReplayKit dispensado")
+                    return
+                }
+                FrameLogger.shared.logEvent("MirrorVideoPipeline: nenhum frame do ReplayKit depois do didBecomeActive (sem ida pra background) — reiniciando a captura")
+                self.restartReplayKitCapture()
+            }
+            return
+        }
+        restartReplayKitCapture()
+    }
+
+    /// Reinício da captura (antes era o corpo inteiro do `handleForeground()`). Espera meio
+    /// segundo antes de reiniciar pra dar tempo do `stopCapture` disparado por `stop()`
+    /// terminar no nível do OS antes de chamar `recorder.startCapture` de novo.
+    private func restartReplayKitCapture() {
         guard isRunning else { return }
         FrameLogger.shared.logEvent("MirrorVideoPipeline: app voltou ao foreground com captura ativa — reiniciando ReplayKit (captura in-app não retoma frames sozinha após background)")
         let width = targetWidth
@@ -236,7 +327,17 @@ final class MirrorVideoPipeline {
     /// (`REQ_RV_DATA_START`) — inicia captura+encode com os parâmetros negociados no
     /// `ReqConfigCapture` (cmdType=16). Idempotente.
     func start(width: Int, height: Int, bitRate: Int, fps: Int) {
-        guard !isRunning else { return }
+        guard !isRunning else {
+            // Entrada 34: o painel mandou cmdType=112 de novo com o pipeline rodando =
+            // decoder NOVO do lado dele (reconexão `supportMirrorReconnect`). Antes era
+            // no-op: o painel recebia P-frames sem referência até o próximo IDR periódico
+            // (até 2s de imagem quebrada/cinza). Força um IDR já.
+            requestKeyframe(reason: "start() com o pipeline já rodando (painel repetiu cmdType=112 ou reinício interno)")
+            return
+        }
+        captureStartedAt = Date()
+        lastReplayKitBufferAt = nil
+        awaitingRequestedKeyframe = false
         targetWidth = width > 0 ? width : 1024
         targetHeight = height > 0 ? height : 480
         targetFPS = fps > 0 ? fps : 20
@@ -279,6 +380,7 @@ final class MirrorVideoPipeline {
             backpressureSkipCount = 0
             queueOverflowCount = 0
             encodeCallbackErrorCount = 0
+            encoderDropCount = 0
             captureConfirmedStarted = false
             isRunning = true
             usingSyntheticSource = true
@@ -305,6 +407,7 @@ final class MirrorVideoPipeline {
         backpressureSkipCount = 0
         queueOverflowCount = 0
         encodeCallbackErrorCount = 0
+        encoderDropCount = 0
         captureConfirmedStarted = false
         isRunning = true
         recorder.isMicrophoneEnabled = false
@@ -312,6 +415,7 @@ final class MirrorVideoPipeline {
 
         FrameLogger.shared.logEvent("MirrorVideoPipeline: iniciando captura ReplayKit (\(targetWidth)x\(targetHeight) @\(targetFPS)fps, bitRate=\(targetBitRate))")
 
+        replayKitRequested = true
         recorder.startCapture(handler: { [weak self] sampleBuffer, bufferType, error in
             guard bufferType == .video, error == nil else { return }
             guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
@@ -329,6 +433,7 @@ final class MirrorVideoPipeline {
                     FrameLogger.shared.logEvent("MirrorVideoPipeline: startCapture falhou — \(error.localizedDescription)")
                     self.isRunning = false
                     self.captureConfirmedStarted = false
+                    self.replayKitRequested = false
                     // Retry só no fluxo de reinício pós-background (ver
                     // `foregroundRestartRetriesRemaining`): a falha típica é o estado de
                     // gravação do OS preso ("iniciar uma gravação durante um estado de
@@ -404,6 +509,18 @@ final class MirrorVideoPipeline {
         })
     }
 
+    /// Entrada 34: esvazia a fila e força IDR no próximo encode — chamado quando o painel
+    /// abre um decoder novo (reconexão do canal 10920 ou cmdType=112 repetido). NÃO mexe
+    /// em `hasDeliverableKeyframe` (base do `hasDeliveredVideo`, que libera o fallback
+    /// sintético ao bloquear o celular): a fila só volta a aceitar P-frames depois do IDR.
+    func requestKeyframe(reason: String) {
+        guard isRunning else { return }
+        pendingFrames.removeAll()
+        forceKeyframeOnNextEncode = true
+        awaitingRequestedKeyframe = true
+        FrameLogger.shared.logEvent("MirrorVideoPipeline: keyframe forçado — \(reason)")
+    }
+
     /// Chamado pelo `MirrorStreamListener.stop()`. Idempotente.
     func stop() {
         // ANTES do guard de propósito: mesmo um stop() redundante (isRunning já false —
@@ -413,6 +530,7 @@ final class MirrorVideoPipeline {
         restartGeneration &+= 1
         guard isRunning else { return }
         isRunning = false
+        replayKitRequested = false
         // 2026-09-10: só chama `recorder.stopCapture` se o `startCapture` já confirmou que a
         // gravação realmente começou no OS (ver `captureConfirmedStarted`) — corrige a race
         // `stopCapture erro — Falha devido a tentativa de parar uma gravação que não estava em
@@ -445,6 +563,8 @@ final class MirrorVideoPipeline {
         lastFrameDeliveredAt = nil
         frameCounter = 0
         usingSyntheticSource = false
+        awaitingRequestedKeyframe = false
+        lastReplayKitBufferAt = nil
         // Apontado na revisão independente: sem zerar aqui, um retry de reinício
         // pós-background armado ANTES deste stop() (ex.: usuário desconectou no meio)
         // podia ressuscitar a captura ReplayKit sem sessão de mirror nenhuma.
@@ -514,12 +634,34 @@ final class MirrorVideoPipeline {
     /// falhar bloqueado, os logs de status abaixo + `handleEncodeCallbackFailure` dizem
     /// exatamente onde e com que código (aí o plano B é encoder de software).
     ///
-    /// Cadência ~1fps (ver `MapFrameSource.frameInterval`). Cada chamada força um
-    /// keyframe: mais simples e robusto do que inter-frames entre dois mapas que mudam
-    /// muito entre si.
+    /// Cadência 5fps (ver `MapFrameSource.frameInterval`).
+    ///
+    /// Entrada 34 — CORREÇÃO DA TAXA DO MODO BLOQUEADO: até a 0.33 cada chamada forçava um
+    /// keyframe E o timestamp avançava 1s "virtual" por frame (resquício da época de 1fps).
+    /// A 5fps o rate control enxergava 1 frame/s e dava a CADA frame o orçamento de um
+    /// segundo inteiro: os logs de 17, 23, 24 e 29/09 mostram keyframes de 113–198 KB a
+    /// ~4–5 fps ≈ 5–6 Mbps no WiFi (4× o teto de 1,5 Mbps; em foreground o mesmo mapa
+    /// sai em P-frames de ~1 KB). Agora: timestamp do relógio real (o rate control vê os
+    /// 5fps verdadeiros), P-frames entre IDRs periódicos (`MaxKeyFrameInterval` do modo
+    /// sintético, 2s) e IDR forçado só quando precisa (início, troca de encoder, estouro
+    /// de fila, decoder novo do painel) — mesma política do caminho ReplayKit.
+    /// Mesma contrapressão do caminho ReplayKit: com a fila cheia (painel parou de puxar —
+    /// WiFi engasgado ou sessão morrendo), não vale codificar um frame que o próximo
+    /// estouro de fila descartaria. Entrada 34 (revisão): o `MapFrameSource` consulta isto
+    /// ANTES de desenhar — antes desenhava o frame inteiro pra ele ser jogado fora aqui.
+    func shouldSkipSyntheticFrameForBackpressure() -> Bool {
+        guard !forceKeyframeOnNextEncode && pendingFrames.count >= Self.maxQueuedFrames else { return false }
+        backpressureSkipCount += 1
+        if backpressureSkipCount == 1 || backpressureSkipCount % 30 == 0 {
+            FrameLogger.shared.logEvent("MirrorVideoPipeline: pulando frame sintético por contrapressão (fila cheia, painel não está puxando) — \(backpressureSkipCount) pulos nesta sessão")
+        }
+        return true
+    }
+
     func feedSyntheticFrame(_ image: UIImage) {
         guard isRunning, usingSyntheticSource, let session = compressionSession,
               let pool = pixelBufferPool else { return }
+        if shouldSkipSyntheticFrameForBackpressure() { return }
         guard let cgImage = image.cgImage else {
             FrameLogger.shared.logEvent("MirrorVideoPipeline: feedSyntheticFrame — UIImage sem CGImage, frame descartado")
             return
@@ -554,26 +696,36 @@ final class MirrorVideoPipeline {
         cgContext.draw(cgImage, in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
         CVPixelBufferUnlockBaseAddress(bufferToEncode, [])
 
-        // Timestamps sintéticos: continua a linha do tempo de onde `lastAcceptedPresentationTime`
-        // parou, avançando 1s "virtual" por frame sintético — não precisa bater com o relógio
-        // real, só precisa ser monotonicamente crescente pro VTCompressionSession (reordering já
-        // está desligado, `kVTCompressionPropertyKey_AllowFrameReordering=false`).
-        let presentationTime: CMTime
+        // Timestamps sintéticos (entrada 34): relógio REAL do host (mesma base de tempo do
+        // ReplayKit) — o rate control precisa ver o intervalo verdadeiro entre frames pra
+        // repartir o bitrate. Antes avançava 1s "virtual" por frame (ver comentário da
+        // função). Garante monotonia estrita (reordering desligado exige PTS crescente).
+        var presentationTime = CMClockGetTime(CMClockGetHostTimeClock())
+        var frameDuration = CMTime(value: 1, timescale: CMTimeScale(SyntheticVideo.fps))
         if let last = lastAcceptedPresentationTime {
-            presentationTime = CMTimeAdd(last, CMTime(value: 1, timescale: 1))
-        } else {
-            presentationTime = CMTime(value: 0, timescale: 1)
+            if CMTimeCompare(presentationTime, last) <= 0 {
+                presentationTime = CMTimeAdd(last, CMTime(value: 1, timescale: 1000))
+            }
+            let delta = CMTimeSubtract(presentationTime, last)
+            let deltaSeconds = CMTimeGetSeconds(delta)
+            if deltaSeconds > 0.01 && deltaSeconds < 2.0 {
+                frameDuration = delta
+            }
         }
         lastAcceptedPresentationTime = presentationTime
 
         frameCounter += 1
         var flags = VTEncodeInfoFlags()
-        let frameProperties = [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary
+        var frameProperties: CFDictionary?
+        if forceKeyframeOnNextEncode {
+            frameProperties = [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary
+            forceKeyframeOnNextEncode = false
+        }
         let status = VTCompressionSessionEncodeFrame(
             session,
             imageBuffer: bufferToEncode,
             presentationTimeStamp: presentationTime,
-            duration: CMTime(value: 1, timescale: 1),
+            duration: frameDuration,
             frameProperties: frameProperties,
             sourceFrameRefcon: nil,
             infoFlagsOut: &flags
@@ -586,6 +738,9 @@ final class MirrorVideoPipeline {
         // auto-recupera assim que o OS deixar.
         if status != noErr {
             FrameLogger.shared.logEvent("MirrorVideoPipeline: VTCompressionSessionEncodeFrame (sintético) falhou — status=\(status)")
+            // Entrada 34: com P-frames, um frame que falhou quebra a cadeia — o próximo
+            // precisa ser IDR (o pedido de IDR, se havia, foi consumido acima).
+            forceKeyframeOnNextEncode = true
             if status == kVTInvalidSessionErr {
                 FrameLogger.shared.logEvent("MirrorVideoPipeline: sessão de encode inválida no modo sintético — recriando com encoder de software")
                 rebuildCompressionSession(softwareEncoder: true)
@@ -664,8 +819,19 @@ final class MirrorVideoPipeline {
             NSNumber(value: 1), // janela em segundos
         ]
         _ = VTSessionSetProperty(compressionSession, key: kVTCompressionPropertyKey_DataRateLimits, value: dataRateLimits as CFArray)
-        _ = VTSessionSetProperty(compressionSession, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: targetFPS))
-        _ = VTSessionSetProperty(compressionSession, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: targetFPS * 2))
+        if softwareEncoder {
+            // Entrada 34: o encoder de software só é usado no modo sintético (celular
+            // bloqueado, `MapFrameSource` a `SyntheticVideo.fps`) — informa o fps REAL e
+            // pede IDR a cada `keyFrameIntervalSeconds` (P-frames no meio). Antes herdava
+            // os 20fps do ReplayKit e todo frame era IDR forçado (ver `feedSyntheticFrame`).
+            let keyFrameEvery = Int((Double(SyntheticVideo.fps) * SyntheticVideo.keyFrameIntervalSeconds).rounded())
+            _ = VTSessionSetProperty(compressionSession, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: SyntheticVideo.fps))
+            _ = VTSessionSetProperty(compressionSession, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: keyFrameEvery))
+            _ = VTSessionSetProperty(compressionSession, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: SyntheticVideo.keyFrameIntervalSeconds))
+        } else {
+            _ = VTSessionSetProperty(compressionSession, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: targetFPS))
+            _ = VTSessionSetProperty(compressionSession, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: targetFPS * 2))
+        }
         _ = VTCompressionSessionPrepareToEncodeFrames(compressionSession)
 
         self.compressionSession = compressionSession
@@ -696,6 +862,9 @@ final class MirrorVideoPipeline {
         // handler do ReplayKit em background, mas essa guarda evita misturar as duas
         // fontes no raro caso de uma race na transição foreground/background.
         guard isRunning, !usingSyntheticSource, let session = compressionSession else { return }
+        // Entrada 34: prova de vida da captura pro `handleForeground()` (antes do throttle
+        // de FPS e da contrapressão — o que interessa é o ReplayKit estar entregando).
+        lastReplayKitBufferAt = Date()
 
         // ACHADO no log do teste de campo 2026-09-10: a ReplayKit chama esse handler no
         // ritmo NATIVO de captura da tela (bem mais rápido que os ~20fps negociados) — o
@@ -825,7 +994,23 @@ final class MirrorVideoPipeline {
     /// hardware for restrito em background, é AQUI que a evidência apareceria e se perdia.
     /// Amostrado 1º + a cada 10 (o ReplayKit a ~20fps poderia gerar rajadas).
     private var encodeCallbackErrorCount = 0
+    private var encoderDropCount = 0
     fileprivate func handleEncodeCallbackFailure(_ status: OSStatus) {
+        // Entrada 34 (revisão): o frame não saiu do encoder. Se era o IDR pedido (ou a fila
+        // está sem keyframe base), pede outro JÁ — senão o painel esperava o IDR periódico
+        // (até 2s de imagem parada) com `awaitingRequestedKeyframe` ligado descartando tudo.
+        if awaitingRequestedKeyframe || !hasDeliverableKeyframe {
+            forceKeyframeOnNextEncode = true
+        }
+        // status == noErr sem sampleBuffer = o encoder DESCARTOU o frame (real-time sob
+        // carga) — não é erro; loga à parte, amostrado.
+        if status == noErr {
+            encoderDropCount += 1
+            if encoderDropCount == 1 || encoderDropCount % 30 == 0 {
+                FrameLogger.shared.logEvent("MirrorVideoPipeline: encoder descartou um frame (sem erro — carga/tempo real), ocorrência nº \(encoderDropCount) (log amostrado 1/30)")
+            }
+            return
+        }
         encodeCallbackErrorCount += 1
         if encodeCallbackErrorCount == 1 || encodeCallbackErrorCount % 10 == 0 {
             FrameLogger.shared.logEvent("MirrorVideoPipeline: callback de encode falhou — status=\(status), ocorrência nº \(encodeCallbackErrorCount) (log amostrado 1/10). Se em background: possível restrição do encoder de hardware (spike Fase 2)")
@@ -868,11 +1053,13 @@ final class MirrorVideoPipeline {
             pendingFrames.removeAll()
             pendingFrames.append(frame)
             hasDeliverableKeyframe = true
+            awaitingRequestedKeyframe = false
             return
         }
-        guard hasDeliverableKeyframe else {
-            // P-frame chegou antes de termos um keyframe base (ex.: logo após um flush) —
-            // descarta; o próximo keyframe forçado reabre a fila.
+        guard hasDeliverableKeyframe, !awaitingRequestedKeyframe else {
+            // P-frame chegou antes de termos um keyframe base (ex.: logo após um flush, ou
+            // em voo no encoder quando o painel abriu um decoder novo — `requestKeyframe`)
+            // — descarta; o próximo keyframe forçado reabre a fila.
             return
         }
         pendingFrames.append(frame)

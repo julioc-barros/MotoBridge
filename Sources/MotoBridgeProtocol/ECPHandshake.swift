@@ -3,11 +3,53 @@ import Foundation
 /// Comandos de handshake/identificação — VALIDADOS contra a captura real (seção 7 do relatório).
 public enum ECPHandshake {
 
+    /// Tipo de celular anunciado no cmd 48 — enum do protocolo
+    /// (`ECTinyPlus.ClientInfoRly.PhoneType` no APK oficial decompilado: ANDROID=0,
+    /// IOS=1). O app Android oficial nunca chama `setPhoneType`, então manda sempre 0 —
+    /// foi esse o valor capturado e copiado desde o início do projeto.
+    ///
+    /// Entrada 34: o valor MUDA o tipo de rede que o painel monta (ver `BuildNetStatus`):
+    /// pra Android ele pede o hotspot do celular (status 2); um iPhone não consegue subir
+    /// hotspot por API, então o fluxo iOS é o painel oferecer a rede própria (status 1 +
+    /// `carNetDeviceInfo`) — o "Deseja conectar à rede AP630_BDB5?" do app oficial.
+    public enum PhoneType: Int {
+        case android = 0
+        case ios = 1
+    }
+
     /// Monta o frame COMMAND_EC_BTP_CLIENT_INFO (48).
     /// Payload real capturado: `{"phoneType":0,"phoneID":"<uuid>"}`
     public static func buildClientInfo(phoneType: Int = 0, phoneID: String) throws -> [UInt8] {
         let json = "{\"phoneType\":\(phoneType),\"phoneID\":\"\(phoneID)\"}"
         return try ECPFrame.build(command: ECPCommand.ecBtpClientInfo, payload: Array(json.utf8))
+    }
+
+    /// Variante tipada (entrada 34).
+    public static func buildClientInfo(phoneType: PhoneType, phoneID: String) throws -> [UInt8] {
+        try buildClientInfo(phoneType: phoneType.rawValue, phoneID: phoneID)
+    }
+
+    /// Semântica REAL do `status` na resposta ao cmd 80 (entrada 34), lida no dispatcher
+    /// do app oficial decompilado (`rl/p.u(BuildNetStatusInfo)` → callbacks
+    /// `BleProtocolBridge.onBuildNet*`). O cmd 80 é o "pedido de montar a rede" (build net),
+    /// não um simples ping — e o status 2 NÃO quer dizer "conectado", quer dizer "me
+    /// manda o hotspot do celular":
+    ///
+    /// | status | callback oficial          | significado                                        |
+    /// |--------|---------------------------|----------------------------------------------------|
+    /// | -2     | onBuildNetAuthFail        | autenticação recusada                              |
+    /// | -1     | onBuildNetAuthPending     | autenticação pendente                              |
+    /// |  0     | onBuildNetSucceed         | rede montada                                       |
+    /// |  1     | onBuildNetNeedPhoneBuild  | painel oferece a REDE DELE (`carNetDeviceInfo`)    |
+    /// |  2     | onBuildNetUsePhoneAp      | painel quer o AP do CELULAR (resposta: cmd 82)     |
+    ///
+    /// Qualquer status >= 0 implica autenticação aceita (o BLE está de pé).
+    public enum BuildNetStatus: Int {
+        case authFail = -2
+        case authPending = -1
+        case succeed = 0
+        case carProvidesNetwork = 1
+        case usePhoneAP = 2
     }
 
     /// Monta o frame de ping/keepalive COMMAND_CONN_HANDSHAKE (80) — payload vazio.
@@ -31,12 +73,17 @@ public enum ECPHandshake {
     public struct HandshakeStatus {
         public let status: Int
         public let carNetDeviceInfo: CarNetDeviceInfo?
+
+        /// Entrada 34 — ver `BuildNetStatus`. `nil` pra valor desconhecido.
+        public var buildNet: BuildNetStatus? { BuildNetStatus(rawValue: status) }
+        /// Entrada 34: autenticação BLE aceita (status 0, 1 ou 2). Antes o app só tratava
+        /// o 2 como "conectado" — no fluxo da rede da moto o painel responde 1 (e depois 0).
+        public var isAuthenticated: Bool { status >= 0 }
     }
 
     /// Faz o parse da resposta do painel ao ping (comando 80, payload JSON `{"status": N}`,
     /// ou `{"status":1,"carNetDeviceInfo":{"ssid":...,"pwd":...}}` quando o painel está
-    /// oferecendo o AP próprio dele). Valores observados: -1 (pendente), 1 (oferecendo AP
-    /// próprio) e 2 (conectado).
+    /// oferecendo o AP próprio dele). Significado de cada valor: ver `BuildNetStatus`.
     public static func parseHandshakeStatus(_ payload: [UInt8]) -> HandshakeStatus? {
         let text = String(decoding: payload, as: UTF8.self)
         guard let data = text.data(using: .utf8) else { return nil }

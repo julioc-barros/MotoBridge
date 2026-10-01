@@ -41,6 +41,7 @@ public final class HotspotConfig: ObservableObject {
         static let bridgeMode = "motobridge.bridge.mode"
         static let panelSSID = "motobridge.panel.ssid"
         static let panelPassword = "motobridge.panel.password"
+        static let panelSubnetPrefix = "motobridge.panel.subnetPrefix"
     }
 
     @Published public var ssid: String {
@@ -69,6 +70,14 @@ public final class HotspotConfig: ObservableObject {
         didSet { UserDefaults.standard.set(panelPassword, forKey: Keys.panelPassword) }
     }
 
+    /// Entrada 34: faixa da rede do painel (ex.: "192.168.13.") aprendida no primeiro
+    /// identity-check aceito pela rede da moto — é como o app reconhece, nas próximas
+    /// sessões, que o iPhone já está na rede do painel (SSID não é legível sem a
+    /// entitlement de Wi-Fi info). `nil` = ainda não aprendida (usa o padrão do BLEManager).
+    @Published public private(set) var panelSubnetPrefix: String? {
+        didSet { UserDefaults.standard.set(panelSubnetPrefix, forKey: Keys.panelSubnetPrefix) }
+    }
+
     public var isConfigured: Bool {
         !ssid.trimmingCharacters(in: .whitespaces).isEmpty
             && !password.trimmingCharacters(in: .whitespaces).isEmpty
@@ -85,6 +94,14 @@ public final class HotspotConfig: ObservableObject {
         if panelPassword != password { panelPassword = password }
     }
 
+    /// Entrada 34: "192.168.13.1" → guarda "192.168.13.".
+    public func rememberPanelSubnet(fromPanelIP ip: String) {
+        let octets = ip.split(separator: ".")
+        guard octets.count == 4 else { return }
+        let prefix = octets.prefix(3).joined(separator: ".") + "."
+        if panelSubnetPrefix != prefix { panelSubnetPrefix = prefix }
+    }
+
     public init() {
         self.ssid = UserDefaults.standard.string(forKey: Keys.ssid) ?? ""
         self.password = UserDefaults.standard.string(forKey: Keys.password) ?? ""
@@ -92,5 +109,6 @@ public final class HotspotConfig: ObservableObject {
             .flatMap(WifiBridgeMode.init(rawValue:)) ?? .motoNet
         self.panelSSID = UserDefaults.standard.string(forKey: Keys.panelSSID) ?? ""
         self.panelPassword = UserDefaults.standard.string(forKey: Keys.panelPassword) ?? ""
+        self.panelSubnetPrefix = UserDefaults.standard.string(forKey: Keys.panelSubnetPrefix)
     }
 }

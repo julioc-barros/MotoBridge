@@ -492,6 +492,12 @@ public final class MirrorStreamListener {
         if reconnectGraceTimer != nil {
             FrameLogger.shared.logEvent("MirrorStream[\(channel.label):\(channel.port)]: reconexão espontânea do painel durante a janela de graça (supportMirrorReconnect)")
         }
+        // Entrada 34: conexão nova no canal de dados = decoder novo no painel — com o
+        // pipeline já rodando (reconexão), ele precisa de um IDR na hora, não de P-frames
+        // órfãos até o próximo keyframe periódico. No-op se o pipeline ainda não começou.
+        if channel.port == 10920 {
+            MirrorVideoPipeline.shared.requestKeyframe(reason: "painel (re)conectou o canal de dados 10920")
+        }
         connection.stateUpdateHandler = { [weak self] state in
             Task { @MainActor in
                 switch state {

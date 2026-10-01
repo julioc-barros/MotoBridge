@@ -24,6 +24,12 @@ public final class MirrorBridgeClient: ObservableObject {
 
     @Published public private(set) var status: Status = .idle
 
+    /// Entrada 34: chamado quando o painel aceita a identidade, com o IP dele — o
+    /// `BLEManager` usa pra recuperação leve e pra aprender a faixa da rede da moto.
+    public var onAccepted: ((String) -> Void)?
+    /// IP da tentativa atual (pro `onAccepted`).
+    private var currentTargetIP: String?
+
     private var connection: NWConnection?
     /// Cancela e loga como TIMEOUT se a conexão nunca sair de `.waiting`/`.connecting` —
     /// adicionado em 2026-09-08 porque o log do 7º teste de campo mostrou 6 tentativas de
@@ -35,36 +41,40 @@ public final class MirrorBridgeClient: ObservableObject {
     public init() {}
 
     /// Abre a conexão TCP com o painel na porta 10930 e manda o frame de identidade
-    /// assim que conectar. IP vem do cmd 83 (`ECPWifiBridge.NetworkInterface.ip`).
-    public func connect(toPanelIP ip: String) {
+    /// assim que conectar. IP vem do cmd 83 (`ECPWifiBridge.NetworkInterface.ip`) ou, no
+    /// modo rede da moto, do gateway da rede do painel.
+    ///
+    /// `requireWiFi` (entrada 34): prende a conexão à interface WiFi, como o app oficial
+    /// faz no "connectByAp" (`bindSocket` na rede WiFi) — na rede da moto não há
+    /// internet, e sem isso o iOS poderia tentar a rota pelo celular. Não usar no modo
+    /// Hotspot Pessoal: lá o painel fica na interface do hotspot (bridge), não no WiFi.
+    public func connect(toPanelIP ip: String, requireWiFi: Bool = false) {
         disconnect()
         status = .connecting
-        FrameLogger.shared.logMirror(direction: .tx, text: "conectando \(ip):\(ECPMirrorBridge.port)")
+        currentTargetIP = ip
+        FrameLogger.shared.logMirror(direction: .tx, text: "conectando \(ip):\(ECPMirrorBridge.port)\(requireWiFi ? " (preso ao WiFi)" : "")")
 
         let params = NWParameters.tcp
+        if requireWiFi {
+            params.requiredInterfaceType = .wifi
+        }
         let endpoint = NWEndpoint.Host(ip)
         let port = NWEndpoint.Port(rawValue: ECPMirrorBridge.port)!
         let conn = NWConnection(host: endpoint, port: port, using: params)
         connection = conn
 
-        let timeout = DispatchWorkItem { [weak self] in
-            Task { @MainActor in
-                guard let self, self.connection === conn else { return }
-                FrameLogger.shared.logMirror(direction: .rx, text: "TIMEOUT: sem resposta de \(ip):\(ECPMirrorBridge.port) em 6s (status atual: \(self.status))")
-                self.status = .failed("timeout (6s) esperando \(ip)")
-                conn.cancel()
-                self.connection = nil
-            }
-        }
-        timeoutWorkItem = timeout
-        DispatchQueue.main.asyncAfter(deadline: .now() + 6, execute: timeout)
+        armTimeout(for: conn, ip: ip, phase: "conectando")
 
         conn.stateUpdateHandler = { [weak self] newState in
             Task { @MainActor in
                 guard let self, self.connection === conn else { return }
                 switch newState {
                 case .ready:
-                    self.timeoutWorkItem?.cancel()
+                    // Entrada 34 (revisão): em vez de só cancelar, rearma um timeout NOVO pra
+                    // fase de resposta — antes, depois do `.ready` não havia limite, e se o
+                    // WiFi caísse logo após mandar a identidade o status ficava em
+                    // `.sentIdentity` pra sempre (o que trava o modo rede da moto).
+                    self.armTimeout(for: conn, ip: ip, phase: "esperando a resposta da identidade")
                     self.sendIdentityFrame()
                 case .waiting(let error):
                     // Antes não logava nada aqui — a conexão ficava presa nesse estado sem
@@ -84,7 +94,7 @@ public final class MirrorBridgeClient: ObservableObject {
                     case .accepted, .rejected:
                         break
                     case .sentIdentity where Self.isConnectionReset(error):
-                        self.status = .accepted
+                        self.markAccepted()
                         FrameLogger.shared.logMirror(direction: .rx, text: "conexão fechada pelo painel (esperado após identity check) — tratado como aceito")
                     default:
                         self.status = .failed(error.localizedDescription)
@@ -102,11 +112,49 @@ public final class MirrorBridgeClient: ObservableObject {
         conn.start(queue: .main)
     }
 
+    /// 6s pra cada fase da tentativa (conectar; depois mandar a identidade e ler a
+    /// resposta). Só age se a tentativa ainda não decidiu (aceito/recusado/falhou).
+    private func armTimeout(for conn: NWConnection, ip: String, phase: String) {
+        timeoutWorkItem?.cancel()
+        let timeout = DispatchWorkItem { [weak self] in
+            Task { @MainActor in
+                guard let self, self.connection === conn else { return }
+                switch self.status {
+                case .connecting, .sentIdentity: break
+                default: return
+                }
+                FrameLogger.shared.logMirror(direction: .rx, text: "TIMEOUT: sem resposta de \(ip):\(ECPMirrorBridge.port) em 6s (\(phase); status atual: \(self.status))")
+                self.status = .failed("timeout (6s) esperando \(ip)")
+                conn.cancel()
+                self.connection = nil
+            }
+        }
+        timeoutWorkItem = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6, execute: timeout)
+    }
+
+    /// Status aceito + aviso ao dono (uma vez por tentativa).
+    private func markAccepted() {
+        guard status != .accepted else { return }
+        timeoutWorkItem?.cancel()
+        status = .accepted
+        if let ip = currentTargetIP {
+            onAccepted?(ip)
+        }
+    }
+
     public func disconnect() {
         timeoutWorkItem?.cancel()
         timeoutWorkItem = nil
         connection?.cancel()
         connection = nil
+        // Entrada 34 (revisão): tentativa interrompida no meio (Desconectar, Reiniciar,
+        // troca de modo) não pode deixar o status em `.connecting`/`.sentIdentity` — o
+        // `.cancelled` da conexão é ignorado (ela já não é a atual), e o modo rede da moto
+        // ficaria esperando essa tentativa terminar pra sempre.
+        if status == .connecting || status == .sentIdentity {
+            status = .idle
+        }
     }
 
     /// Detecta ECONNRESET (POSIX -54 / "Connection reset by peer") — o jeito que o
@@ -150,13 +198,17 @@ public final class MirrorBridgeClient: ObservableObject {
                         text: String(decoding: ECPMirrorBridge.body(of: bytes), as: UTF8.self)
                     )
                     if let accepted = ECPMirrorBridge.parseIdentityResponse(bytes) {
-                        self.status = accepted ? .accepted : .rejected
+                        if accepted {
+                            self.markAccepted()
+                        } else {
+                            self.status = .rejected
+                        }
                     }
                 }
                 if let error {
                     if self.status != .accepted && self.status != .rejected {
                         if Self.isConnectionReset(error) {
-                            self.status = .accepted
+                            self.markAccepted()
                             FrameLogger.shared.logMirror(direction: .rx, text: "conexão fechada pelo painel (esperado após identity check) — tratado como aceito")
                         } else {
                             self.status = .failed(error.localizedDescription)
@@ -165,6 +217,15 @@ public final class MirrorBridgeClient: ObservableObject {
                     return
                 }
                 if isComplete {
+                    // Entrada 34 (revisão): painel fechou (FIN) sem resposta válida — antes o
+                    // status ficava em `.sentIdentity` pra sempre (o timeout não age mais
+                    // depois que a conexão sai de `connection`).
+                    if self.status == .connecting || self.status == .sentIdentity {
+                        self.timeoutWorkItem?.cancel()
+                        self.status = .failed("painel fechou a conexão sem responder")
+                        FrameLogger.shared.logMirror(direction: .rx, text: "conexão fechada pelo painel (FIN) sem resposta ao identity check")
+                    }
+                    conn.cancel()
                     self.connection = nil
                 }
             }

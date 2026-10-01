@@ -53,6 +53,14 @@ jobs:
           echo "App encontrado em: $APP_PATH"
           mkdir -p Payload
           cp -r "$APP_PATH" Payload/
+          # Entrada 34: assinatura ad-hoc COM as entitlements do app. Sem isso o binário
+          # saía sem assinatura nenhuma e o Sideloadly não tinha como saber que o app usa
+          # HotspotConfiguration (entrar na rede da moto) — todas as tentativas no iPhone
+          # davam "internal error" (code 8). O Sideloadly reassina por cima com o Apple ID;
+          # o cabeçalho do log do app mostra se a entitlement chegou ao perfil instalado.
+          codesign --force --sign - --timestamp=none \
+            --entitlements iOSApp/MotoBridge.entitlements Payload/MotoBridge.app
+          codesign -d --entitlements - --xml Payload/MotoBridge.app || true
           zip -r MotoBridge-unsigned.ipa Payload
       - uses: actions/upload-artifact@v4
         with:
