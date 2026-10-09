@@ -49,6 +49,7 @@ final class MapFrameSource {
 
     private weak var navigation: NavigationManager?
     private var timer: DispatchSourceTimer?
+    private var generation = 0
     private var isRunning = false
 
     /// Cache das coordenadas da rota — extrair polyline é O(n) e a rota só muda quando o
@@ -75,6 +76,8 @@ final class MapFrameSource {
     private var framesFed = 0
     /// Modo de composição do mapa ("snapshot real" vs "vetorial") — logado só na mudança.
     private var lastMapMode: String?
+    /// Entrada 40: contador pra reduzir a página inicial (que muda devagar) a ~1,7 fps.
+    private var idleTick = 0
 
     private func logSkip(_ reason: String) {
         guard reason != lastSkipReason else { return }
@@ -98,6 +101,7 @@ final class MapFrameSource {
             return
         }
         isRunning = true
+        generation &+= 1
         // Rumo da sessão anterior pode estar muito defasado (o usuário rodou em foreground
         // e mudou de direção) — re-semeia com a primeira leitura fresca em vez de girar
         // aos poucos do rumo velho até o atual (apontado na revisão independente).
@@ -110,21 +114,25 @@ final class MapFrameSource {
     func stop() {
         guard isRunning else { return }
         isRunning = false
+        generation &+= 1
         timer?.cancel()
         timer = nil
         FrameLogger.shared.logEvent("MapFrameSource: parado (\(framesFed) frames sintéticos entregues nesta ativação)")
         framesFed = 0
+        idleTick = 0
         lastSkipReason = nil
         lastMapMode = nil
     }
 
     private func scheduleNext() {
         guard isRunning else { return }
+        let gen = generation
         let t = DispatchSource.makeTimerSource(queue: queue)
         t.schedule(deadline: .now() + Self.frameInterval)
         t.setEventHandler { [weak self] in
             Task { @MainActor in
-                self?.renderAndScheduleNext()
+                guard let self, self.generation == gen else { return }
+                self.renderAndScheduleNext()
             }
         }
         timer = t
@@ -139,7 +147,12 @@ final class MapFrameSource {
 
     private func renderFrame() {
         guard let navigation else { logSkip("NavigationManager não configurado"); return }
-        guard navigation.state == .navigating else { logSkip("navegação não está ativa (state=\(navigation.state))"); return }
+        guard navigation.state == .navigating else {
+            // Entrada 40: sem navegação, o modo independente desenha a página inicial da moto.
+            if MirrorVideoPipeline.shared.independentSession { renderHome(navigation) }
+            else { logSkip("navegação não está ativa (state=\(navigation.state))") }
+            return
+        }
         guard let location = navigation.lastLocation else { logSkip("sem coordenada atual (GPS ainda não entregou posição)"); return }
 
         // Entrada 34: sem pipeline aceitando frame (sessão de mirror caiu e o painel ainda
@@ -223,6 +236,69 @@ final class MapFrameSource {
         if framesFed == 1 || framesFed % 10 == 0 {
             let ms = Int(Date().timeIntervalSince(started) * 1000)
             FrameLogger.shared.logEvent("MapFrameSource: frame sintético nº \(framesFed) entregue (render CPU em \(ms)ms)")
+        }
+    }
+
+    // MARK: - Página inicial (entrada 40)
+
+    /// Sem navegação, no modo independente: desenha a página inicial da moto (mesma do
+    /// `HomePanelView`) em CPU e entrega ao pipeline. ~1,7 fps — o conteúdo muda devagar e o
+    /// painel só precisa de frames mais frequentes que o timeout de starvation (~5 s).
+    private func renderHome(_ navigation: NavigationManager) {
+        idleTick += 1
+        if idleTick % 3 != 1 { return }
+        guard MirrorVideoPipeline.shared.isAcceptingSyntheticFrames else {
+            logSkip("pipeline de vídeo não está aceitando frames (página inicial)")
+            return
+        }
+        if MirrorVideoPipeline.shared.shouldSkipSyntheticFrameForBackpressure() { return }
+        let width = MirrorVideoPipeline.shared.currentTargetWidth
+        let height = MirrorVideoPipeline.shared.currentTargetHeight
+        guard width > 0, height > 0 else { return }
+        lastSkipReason = nil
+
+        let loc = navigation.lastLocation
+        var speed: Int?
+        if let s = loc?.speed, s >= 0 {
+            let kmh = Int((s * 3.6).rounded())
+            speed = kmh < 3 ? 0 : kmh
+        }
+        var heading: Double? = navigation.heading
+        if let l = loc, l.speed > 2, l.course >= 0 { heading = l.course }
+        var altitude: Double?
+        if let l = loc, l.verticalAccuracy >= 0 { altitude = l.altitude }
+
+        let stats = RideStats.shared
+        let fuel = FuelLog.shared
+        let device = DeviceStatus.shared
+        let health = SessionHealth.shared
+        let status: (String, UIColor) = {
+            if health.apDeaf { return ("Wi-Fi do painel travou", UIColor(red: 1.0, green: 0.38, blue: 0.38, alpha: 1)) }
+            if navigation.state == .arrived {
+                let text = navigation.pendingFinalName.map { "Parada · retomar: \($0)" } ?? "Chegou ao destino"
+                return (text, UIColor(red: 0.25, green: 0.88, blue: 0.55, alpha: 1))
+            }
+            if let since = health.mirrorUpSince {
+                return ("Painel conectado · \(StatusSummary.duration(Date().timeIntervalSince(since)))",
+                        UIColor(red: 0.25, green: 0.88, blue: 0.55, alpha: 1))
+            }
+            return ("Aguardando o painel", UIColor(red: 1.0, green: 0.70, blue: 0.20, alpha: 1))
+        }()
+        let data = HomeFrameData(
+            speedKmh: speed, maxSpeedKmh: Int(stats.maxSpeedKmh.rounded()),
+            headingDegrees: heading, altitudeMeters: altitude,
+            batteryPercent: device.batteryPercent, charging: device.charging,
+            tripKm: stats.tripKm, odometerKm: stats.odometerKm,
+            rangeKm: fuel.remainingRangeKm(odometerKm: stats.odometerKm),
+            kmPerLiter: fuel.averageKmPerLiter,
+            statusText: status.0, statusColor: status.1)
+        let started = Date()
+        let image = HomeFrameRenderer.compose(size: CGSize(width: CGFloat(width), height: CGFloat(height)), data: data)
+        MirrorVideoPipeline.shared.feedSyntheticFrame(image)
+        framesFed += 1
+        if framesFed == 1 || framesFed % 20 == 0 {
+            let ms = Int(Date().timeIntervalSince(started) * 1000)
+            FrameLogger.shared.logEvent("MapFrameSource: página inicial nº \(framesFed) entregue (render CPU em \(ms)ms)")
         }
     }
 
@@ -480,7 +556,7 @@ final class MapFrameSource {
                 .foregroundColor: UIColor.yellow,
                 .backgroundColor: UIColor.black.withAlphaComponent(0.6),
             ]
-            (" modo mapa (celular bloqueado) " as NSString)
+            (" mapa " as NSString)
                 .draw(at: CGPoint(x: mapRect.minX + 8, y: 8), withAttributes: badgeAttrs)
 
             // Relógio da entrada 28 REMOVIDO (feedback: o painel da moto já mostra

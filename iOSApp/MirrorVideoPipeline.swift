@@ -116,6 +116,11 @@ final class MirrorVideoPipeline {
     /// ainda chegar dela e pra `feedSyntheticFrame` saber que tem permissão de codificar.
     private var usingSyntheticSource = false
 
+    /// Entrada 40: sessão no modo "painel independente" — o app desenha os quadros (página
+    /// inicial/mapa via `MapFrameSource`) mesmo em primeiro plano, sem ReplayKit. Nesse modo o
+    /// vídeo não depende de qual tela do iPhone está aberta.
+    private(set) var independentSession = false
+
     /// Entrada 34: o `MapFrameSource` consulta isto antes de gastar CPU renderizando — no
     /// log de 29/09 ele desenhou 8.432 frames (~30 min, 5fps) com a sessão de mirror MORTA
     /// desde o 2º minuto: cada frame era jogado fora pelo guard de `feedSyntheticFrame`.
@@ -268,6 +273,8 @@ final class MirrorVideoPipeline {
     /// só reinicia se a captura não entregar nenhum buffer nos 2s seguintes.
     private func handleForeground() {
         guard isRunning else { return }
+        // Entrada 40: no modo independente não há captura ReplayKit pra reiniciar.
+        guard !independentSession else { return }
         var cameFromBackground = false
         if let background = lastBackgroundAt {
             cameFromBackground = background >= (captureStartedAt ?? .distantPast)
@@ -367,7 +374,8 @@ final class MirrorVideoPipeline {
         // o mapa). A captura REAL começa no próximo didBecomeActive via `handleForeground()`
         // (que faz stop()+start() já em foreground). O guard `recorder.isAvailable` é
         // irrelevante neste caminho — ReplayKit não é usado.
-        if UIApplication.shared.applicationState != .active {
+        let independent = PanelMode.independent
+        if independent || UIApplication.shared.applicationState != .active {
             setUpCompressionSession(softwareEncoder: true)
             guard compressionSession != nil else { return }
             cachedParameterSets = nil
@@ -384,7 +392,12 @@ final class MirrorVideoPipeline {
             captureConfirmedStarted = false
             isRunning = true
             usingSyntheticSource = true
+            independentSession = independent
+            if independent {
+                FrameLogger.shared.logEvent("MirrorVideoPipeline: start() em modo PAINEL INDEPENDENTE — sem ReplayKit, frames desenhados pelo app (\(targetWidth)x\(targetHeight), encoder de software)")
+            } else {
             FrameLogger.shared.logEvent("MirrorVideoPipeline: start() com app em background — pulando ReplayKit (evita o prompt de gravação enfileirado pro desbloqueio, 25º teste) e indo direto pro modo sintético (\(targetWidth)x\(targetHeight), encoder de software)")
+            }
             MapFrameSource.shared.start()
             return
         }
@@ -563,6 +576,8 @@ final class MirrorVideoPipeline {
         lastFrameDeliveredAt = nil
         frameCounter = 0
         usingSyntheticSource = false
+        independentSession = false
+        MapFrameSource.shared.stop()
         awaitingRequestedKeyframe = false
         lastReplayKitBufferAt = nil
         // Apontado na revisão independente: sem zerar aqui, um retry de reinício

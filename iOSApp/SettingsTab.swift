@@ -5,10 +5,12 @@ import UIKit
 @MainActor
 struct SettingsTab: View {
     @EnvironmentObject private var ble: BLEManager
+    @EnvironmentObject private var navigation: NavigationManager
     @ObservedObject private var voice = VoiceGuide.shared
     @ObservedObject private var health = SessionHealth.shared
     @ObservedObject private var trips = TripRecorder.shared
     @State private var alertsOn = AlertCenter.shared.enabled
+    @State private var independent = PanelMode.independent
     @State private var sharedFile: SharedFile?
 
     private struct SharedFile: Identifiable {
@@ -19,6 +21,7 @@ struct SettingsTab: View {
     var body: some View {
         NavigationView {
             List {
+                panelSection
                 voiceSection
                 alertsSection
                 healthSection
@@ -30,6 +33,26 @@ struct SettingsTab: View {
             .sheet(item: $sharedFile) { file in
                 SettingsActivityView(items: [file.url])
             }
+        }
+    }
+
+    // MARK: - Painel (entrada 40)
+
+    private var panelSection: some View {
+        Section {
+            Toggle("Painel independente do app", isOn: $independent)
+                .onChange(of: independent) { newValue in
+                    PanelMode.independent = newValue
+                    navigation.startPassiveUpdates()
+                    // O modo vale pra sessão de vídeo que sobe: se já há uma de pé, reconecta.
+                    if health.mirrorUpSince != nil { ble.userRequestedFullRestart() }
+                }
+        } header: {
+            Text("Painel da moto")
+        } footer: {
+            Text(independent
+                 ? "Ligado (recomendado): o app desenha a página inicial e o mapa direto pro painel. Você pode usar outros apps, trocar de aba ou bloquear o celular. O mapa fica plano (sem a visão 3D). Não aparece o aviso de gravação de tela."
+                 : "Desligado: o painel espelha a tela do app (como nas versões anteriores) — só funciona com o app aberto em primeiro plano. Mexer na troca reconecta o painel.")
         }
     }
 

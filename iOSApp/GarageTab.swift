@@ -55,14 +55,14 @@ struct GarageTab: View {
     private var panelCard: some View {
         Card(title: "Painel da moto", systemImage: "rectangle.on.rectangle") {
             Text(health.mirrorUpSince != nil
-                 ? "Espelhamento de pé. O painel mostra a página inicial (velocidade, bússola, bateria, viagem, autonomia) quando não há navegação."
-                 : "Conecte ao painel na aba Conexão. Quando o espelhamento subir, a página inicial aparece sozinha.")
+                 ? "Painel conectado. Ele mostra a página inicial (velocidade, bússola, bateria, viagem, autonomia) quando não há navegação — e continua assim mesmo com você em outro app ou com a tela bloqueada."
+                 : "Conecte ao painel na aba Conexão. Quando subir, a página inicial aparece sozinha no painel.")
                 .font(.system(size: 14, design: .rounded))
                 .foregroundStyle(.white.opacity(0.65))
             Button {
                 onShowPanel()
             } label: {
-                Label("Mostrar página inicial no painel", systemImage: "play.rectangle.fill")
+                Label("Prévia do painel no celular", systemImage: "play.rectangle.fill")
             }
             .buttonStyle(PrimaryButtonStyle())
         }

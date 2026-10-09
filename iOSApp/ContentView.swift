@@ -8,7 +8,7 @@ import UIKit
 /// rua se o TestFlight realmente entregou o build novo. Formato: entrada do changelog
 /// (ESTADO_DO_PROJETO.md) + data. ATUALIZAR SEMPRE que subir um lote novo.
 enum AppBuildInfo {
-    static let label = "entrada 39 — 09/10/2026"
+    static let label = "entrada 40 — 09/10/2026"
 }
 
 /// Logo vetorial do MotoBridge (entrada 30): arco de ponte + seta de navegação,
@@ -114,18 +114,19 @@ struct ContentView: View {
         .onChange(of: navigation.state) { newState in
             switch newState {
             case .navigating:
-                showPanelView = true
+                if !PanelMode.independent { showPanelView = true }
             case .idle, .arrived, .error:
                 // Fim da navegação: com o espelhamento de pé, volta pra página inicial da
                 // moto (a menos que o usuário a tenha fechado); sem espelhamento, fecha.
-                showPanelView = health.mirrorUpSince != nil && !panelDismissed
+                showPanelView = !PanelMode.independent && health.mirrorUpSince != nil && !panelDismissed
             default:
                 break
             }
         }
         .onChange(of: health.mirrorUpSince) { since in
             if since != nil {
-                if !panelDismissed { showPanelView = true }
+                navigation.startPassiveUpdates()
+                if !panelDismissed, !PanelMode.independent { showPanelView = true }
             } else {
                 panelDismissed = false
                 if navigation.state != .navigating { showPanelView = false }
@@ -312,7 +313,7 @@ private struct ConnectionTab: View {
             .opacity(isBusy ? 0.45 : 1)
 
             Button(action: onShowPanel) {
-                Label("Mostrar página inicial no painel", systemImage: "rectangle.on.rectangle")
+                Label("Prévia do painel no celular", systemImage: "rectangle.on.rectangle")
             }
             .buttonStyle(SecondaryButtonStyle())
 
@@ -715,7 +716,7 @@ private struct NavigationTab: View {
                 Button {
                     showPanelView = true
                 } label: {
-                    Label("Mostrar no painel", systemImage: "map.fill")
+                    Label("Prévia do mapa no celular", systemImage: "map.fill")
                 }
                 .buttonStyle(PrimaryButtonStyle())
 

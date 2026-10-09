@@ -238,7 +238,7 @@ public final class NavigationManager: NSObject, ObservableObject {
     /// aqui (ver ressalva no topo desta seção).
     private func handleDidEnterBackground() {
         // Entrada 39: GPS/bússola "de painel" só em primeiro plano (bateria).
-        if state != .navigating, state != .searchingRoute { stopPassiveUpdates() }
+        if state != .navigating, state != .searchingRoute, !keepsGPSForPanel { stopPassiveUpdates() }
         guard state == .navigating, MirrorVideoPipeline.shared.hasDeliveredVideo else { return }
         FrameLogger.shared.logEvent("NavigationManager: app foi pra background com navegação ativa e mirror já ligado — ativando fallback de mapa sintético (MapFrameSource)")
         MirrorVideoPipeline.shared.enterSyntheticMode()
@@ -251,8 +251,17 @@ public final class NavigationManager: NSObject, ObservableObject {
     /// cuida de reiniciar a captura ReplayKit de verdade separadamente.
     private func handleWillEnterForeground() {
         startPassiveUpdates()
+        // Entrada 40: no modo independente o painel segue sendo desenhado pelo app — não volta
+        // pro espelhamento da tela.
+        if MirrorVideoPipeline.shared.independentSession { return }
         MapFrameSource.shared.stop()
         MirrorVideoPipeline.shared.exitSyntheticMode()
+    }
+
+    /// Entrada 40: painel independente com o espelhamento de pé precisa de GPS (velocidade,
+    /// bússola, hodômetro) mesmo com o app em segundo plano.
+    private var keepsGPSForPanel: Bool {
+        PanelMode.independent && SessionHealth.shared.mirrorUpSince != nil
     }
 
     /// Antes só pedia `.whenInUse` — suficiente pra rota/UI em primeiro plano, mas insuficiente
@@ -290,10 +299,11 @@ public final class NavigationManager: NSObject, ObservableObject {
     public func startPassiveUpdates() {
         guard state != .navigating, state != .searchingRoute else { return }
         // Chegada/parada com a tela bloqueada (ou via Siri): não religa GPS em background.
-        guard UIApplication.shared.applicationState != .background else { return }
+        guard UIApplication.shared.applicationState != .background || keepsGPSForPanel else { return }
         let auth = locationManager.authorizationStatus
         guard auth == .authorizedAlways || auth == .authorizedWhenInUse else { return }
-        locationManager.allowsBackgroundLocationUpdates = false
+        locationManager.allowsBackgroundLocationUpdates = PanelMode.independent
+        if PanelMode.independent { locationManager.pausesLocationUpdatesAutomatically = false }
         locationManager.desiredAccuracy = kCLLocationAccuracyBest
         // Sem filtro de distância: parado, o iOS precisa seguir entregando fixes pra velocidade zerar.
         locationManager.distanceFilter = kCLDistanceFilterNone
@@ -472,7 +482,7 @@ public final class NavigationManager: NSObject, ObservableObject {
         trafficETAFactor = 1.0
         trafficDelaySeconds = 0
         isTrafficChecking = false
-        locationManager.stopUpdatingLocation()
+        if !keepsGPSForPanel { locationManager.stopUpdatingLocation() }
         if let frame = try? ECPNavigation.buildEndNavigationFrame() {
             bleManager?.send(frame)
         }
@@ -624,7 +634,7 @@ public final class NavigationManager: NSObject, ObservableObject {
         trafficETAFactor = 1.0
         trafficDelaySeconds = 0
         isTrafficChecking = false
-        locationManager.stopUpdatingLocation()
+        if !keepsGPSForPanel { locationManager.stopUpdatingLocation() }
         if let frame = try? ECPNavigation.buildEndNavigationFrame() {
             bleManager?.send(frame)
         }
