@@ -129,6 +129,17 @@ public final class BLEManager: NSObject, ObservableObject {
     /// casa) — depois de `motoNetHeuristicMaxAttempts` tentativas, desiste daquele IP.
     private var motoNetHeuristicAttempts: (phoneIP: String, count: Int)?
     private static let motoNetHeuristicMaxAttempts = 4
+    /// Entrada 36 ("AP surdo"): no 1º log em Rede da moto (08/10) o Wi-Fi do painel parou de
+    /// responder no meio da viagem com o BLE saudável — o iPhone seguia com IP na faixa mas o
+    /// SYN ficava sem retorno no .1 e o ARP falhava no .2/.254. Só reiniciar o AP (ligar/
+    /// desligar a moto, ou o iPhone reassociar) resolveu. Quando um ciclo completo de
+    /// caminhos falha numa faixa onde o painel JÁ aceitou há pouco, o app para de girar
+    /// pelos IPs-alvo (.2/.254 só geram "Host is down"), espaça as tentativas e avisa o
+    /// usuário do que fazer.
+    private static let motoNetDeafRetryInterval: TimeInterval = 20.0
+    private static let motoNetDeafWindow: TimeInterval = 30 * 60
+    private var motoNetLastAccepted: (prefix: String, at: Date)?
+    private var motoNetDeaf = false
     /// 2ª revisão: o NEHotspot confirmou a entrada na rede do painel (apply OK ou code 13
     /// "alreadyAssociated") — com o IP do en0 de ANTES do join, pra reconhecer o IP novo.
     private var panelNetworkJoinConfirmation: (ipBeforeJoin: String?, alreadyAssociated: Bool)?
@@ -685,6 +696,7 @@ public final class BLEManager: NSObject, ObservableObject {
         en0IPAtCarNetworkOffer = nil
         lastMotoNetAttempt = nil
         motoNetAttempt = nil
+        motoNetDeaf = false
         stopWifiBridgeResend()
         loggedOnceKeys.removeAll()
         lastKnownPanelIP = nil
@@ -1002,6 +1014,10 @@ public final class BLEManager: NSObject, ObservableObject {
         if mirrorBridge.status == .connecting || mirrorBridge.status == .sentIdentity { return }
         let networkName = lastCarNetInfo?.ssid ?? hotspotConfig?.panelSSID ?? ""
         guard let phoneIP = NetworkDiagnostics.currentWiFiIPv4() else {
+            // Entrada 36: Wi-Fi sem IP = o iPhone vai reassociar; recomeça o giro do zero.
+            motoNetAttempt = nil
+            if motoNetDeaf { motoNetHint = "Wi-Fi do iPhone sem IP — aguardando reconectar na rede da moto…" }
+            motoNetDeaf = false
             logOnce("motoNetNoIP", "rede da moto: aguardando o iPhone entrar na rede do painel\(networkName.isEmpty ? "" : " (\(networkName))") — Wi-Fi sem IP (Wi-Fi desligado ou ainda conectando)")
             return
         }
@@ -1045,7 +1061,7 @@ public final class BLEManager: NSObject, ObservableObject {
             return
         }
         if let last = lastMotoNetAttempt, last.phoneIP == phoneIP,
-           Date().timeIntervalSince(last.at) < Self.motoNetRetryInterval {
+           Date().timeIntervalSince(last.at) < (motoNetDeaf ? Self.motoNetDeafRetryInterval : Self.motoNetRetryInterval) {
             return
         }
         // Entrada 35: gira caminho de rede e IP-alvo a cada tentativa (ver `motoNetAttempt`).
@@ -1054,7 +1070,19 @@ public final class BLEManager: NSObject, ObservableObject {
         motoNetAttempt = (phoneIP, index + 1)
         let strategy = order[index % order.count]
         let candidates = motoNetTargetCandidates(phoneIP: phoneIP, knownPanelIP: knownPanelIPHere)
-        let chosenTarget = candidates.isEmpty ? target : candidates[(index / order.count) % candidates.count]
+        // Entrada 36: ciclo completo falhou numa faixa onde o painel já aceitou → "AP surdo".
+        if !motoNetDeaf, index >= order.count, let accepted = motoNetLastAccepted,
+           Self.subnetPrefix(of: phoneIP) == accepted.prefix,
+           Date().timeIntervalSince(accepted.at) < Self.motoNetDeafWindow {
+            motoNetDeaf = true
+            FrameLogger.shared.logEvent("rede da moto: AP DO PAINEL SURDO — o iPhone tem IP (\(phoneIP)) mas o painel não atende (já aceitou há \(Int(Date().timeIntervalSince(accepted.at)))s nesta faixa, ciclo completo de caminhos falhou). Parando de girar IPs-alvo e espaçando as tentativas (\(Int(Self.motoNetDeafRetryInterval))s)")
+        }
+        let chosenTarget: String
+        if motoNetDeaf {
+            chosenTarget = candidates.first ?? target
+        } else {
+            chosenTarget = candidates.isEmpty ? target : candidates[(index / order.count) % candidates.count]
+        }
         lastMotoNetAttempt = (phoneIP, chosenTarget, Date())
         if !onPanelNetwork {
             let previous = motoNetHeuristicAttempts?.phoneIP == phoneIP ? (motoNetHeuristicAttempts?.count ?? 0) : 0
@@ -1062,7 +1090,9 @@ public final class BLEManager: NSObject, ObservableObject {
         }
         if index % order.count == 0 { logNetworkInterfaces("rede da moto, ciclo \(index / order.count + 1)") }
         FrameLogger.shared.logEvent("rede da moto: iPhone na rede do painel (en0=\(phoneIP)) — identity-check #\(index + 1) em \(chosenTarget):10930, caminho \"\(strategy.label)\" (connectByAp do app oficial, sem cmd 82)")
-        if index >= order.count, let detail = mirrorBridge.lastFailureDetail {
+        if motoNetDeaf {
+            motoNetHint = "O Wi-Fi do painel parou de responder (o iPhone segue com IP \(phoneIP), mas a moto não atende). Desligue e ligue o Wi-Fi do iPhone; se não voltar, reinicie a moto. Tento de novo sozinho a cada \(Int(Self.motoNetDeafRetryInterval))s."
+        } else if index >= order.count, let detail = mirrorBridge.lastFailureDetail {
             motoNetHint = "Entrei na rede da moto (\(phoneIP)) mas o painel não respondeu: \(detail). Tentando outros caminhos (#\(index + 1))… Se persistir, exporte o log."
         } else {
             motoNetHint = "iPhone na rede da moto (\(phoneIP)) — ligando o espelhamento…"
@@ -1194,12 +1224,14 @@ public final class BLEManager: NSObject, ObservableObject {
         // 172.20.10.x ficava e a recuperação leve batia no IP errado).
         lastKnownPanelIP = panelIP
         motoNetHeuristicAttempts = nil
+        motoNetDeaf = false
         guard hotspotConfig?.bridgeMode == .motoNet else { return }
         if panelIP.hasPrefix("172.20.10.") {
             motoNetHint = "Espelhamento ativo, mas pelo Hotspot Pessoal (o painel entrou nele). Pra usar a rede da moto: desligue o Hotspot Pessoal e toque em Reiniciar conexão."
             return
         }
         hotspotConfig?.rememberPanelSubnet(fromPanelIP: panelIP)
+        if let prefix = Self.subnetPrefix(of: panelIP) { motoNetLastAccepted = (prefix, Date()) }
         // Entrada 35: guarda o caminho de rede que funcionou (próximas sessões começam por ele).
         let worked = mirrorBridge.currentStrategy
         if worked != .plain { preferredMotoNetStrategy = worked }
