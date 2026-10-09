@@ -140,6 +140,9 @@ public final class BLEManager: NSObject, ObservableObject {
     private static let motoNetDeafWindow: TimeInterval = 30 * 60
     private var motoNetLastAccepted: (prefix: String, at: Date)?
     private var motoNetDeaf = false
+    /// Entrada 37: o app foi relançado pelo iOS (State Restoration) — recomeça a conexão assim
+    /// que o Bluetooth estiver ligado.
+    private var restoredByOS = false
     /// 2ª revisão: o NEHotspot confirmou a entrada na rede do painel (apply OK ou code 13
     /// "alreadyAssociated") — com o IP do en0 de ANTES do join, pra reconhecer o IP novo.
     private var panelNetworkJoinConfirmation: (ipBeforeJoin: String?, alreadyAssociated: Bool)?
@@ -369,7 +372,11 @@ public final class BLEManager: NSObject, ObservableObject {
     public init(phoneID: String) {
         self.phoneID = phoneID
         super.init()
-        centralManager = CBCentralManager(delegate: self, queue: bleQueue)
+        // Entrada 37: State Restoration — se o iOS encerrar o app em background com a conexão
+        // pendente com o painel armada, ele relança o app quando o painel anunciar
+        // (`willRestoreState`) em vez de esperar o usuário abrir o app.
+        centralManager = CBCentralManager(delegate: self, queue: bleQueue,
+                                          options: [CBCentralManagerOptionRestoreIdentifierKey: "com.jcbarros.motobridge.central"])
         // Entrada 34: identity-check aceito → guarda o IP do painel (recuperação leve) e,
         // no modo rede da moto, aprende a faixa da rede do painel.
         mirrorBridge.onAccepted = { [weak self] panelIP in
@@ -816,6 +823,8 @@ public final class BLEManager: NSObject, ObservableObject {
 
     public func mirrorSessionRecoveryNeeded(reason: String) {
         FrameLogger.shared.logEvent("mirrorSessionRecoveryNeeded: \(reason) — estado BLE atual: \(state)")
+        SessionHealth.shared.mirrorDown(reason: reason)
+        AlertCenter.shared.mirrorDropped()
         // Escalada: se o re-convite leve já foi tentado há pouco e o watchdog está
         // reportando a MESMA morte de novo (rearme de 30s), o convite não surtiu efeito —
         // vai direto pro reset completo em vez de re-convidar pra sempre.
@@ -1075,6 +1084,8 @@ public final class BLEManager: NSObject, ObservableObject {
            Self.subnetPrefix(of: phoneIP) == accepted.prefix,
            Date().timeIntervalSince(accepted.at) < Self.motoNetDeafWindow {
             motoNetDeaf = true
+            SessionHealth.shared.panelDeaf()
+            AlertCenter.shared.panelNetworkDeaf()
             FrameLogger.shared.logEvent("rede da moto: AP DO PAINEL SURDO — o iPhone tem IP (\(phoneIP)) mas o painel não atende (já aceitou há \(Int(Date().timeIntervalSince(accepted.at)))s nesta faixa, ciclo completo de caminhos falhou). Parando de girar IPs-alvo e espaçando as tentativas (\(Int(Self.motoNetDeafRetryInterval))s)")
         }
         let chosenTarget: String
@@ -1225,6 +1236,8 @@ public final class BLEManager: NSObject, ObservableObject {
         lastKnownPanelIP = panelIP
         motoNetHeuristicAttempts = nil
         motoNetDeaf = false
+        SessionHealth.shared.mirrorUp(route: mirrorBridge.currentStrategy.label, panelIP: panelIP)
+        AlertCenter.shared.mirrorRecovered()
         guard hotspotConfig?.bridgeMode == .motoNet else { return }
         if panelIP.hasPrefix("172.20.10.") {
             motoNetHint = "Espelhamento ativo, mas pelo Hotspot Pessoal (o painel entrou nele). Pra usar a rede da moto: desligue o Hotspot Pessoal e toque em Reiniciar conexão."
@@ -1441,11 +1454,28 @@ public final class BLEManager: NSObject, ObservableObject {
 }
 
 extension BLEManager: CBCentralManagerDelegate {
+    /// Entrada 37: o iOS relançou o app por causa de um evento BLE pendente (State Restoration).
+    public nonisolated func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
+        let peripherals = (dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral]) ?? []
+        let names = peripherals.map { $0.name ?? $0.identifier.uuidString }.joined(separator: ", ")
+        // Começa do zero (o handshake/estado dessas conexões morreu junto com o processo
+        // antigo): cancela as restauradas e deixa o `startScan` armar a pendente de novo.
+        for peripheral in peripherals { central.cancelPeripheralConnection(peripheral) }
+        Task { @MainActor in
+            FrameLogger.shared.logEvent("State Restoration: iOS relançou o app por evento BLE (periféricos restaurados: \(peripherals.isEmpty ? "nenhum" : names)) — recomeçando a conexão")
+            self.restoredByOS = true
+        }
+    }
+
     public nonisolated func centralManagerDidUpdateState(_ central: CBCentralManager) {
         let newState = central.state
         Task { @MainActor in
             FrameLogger.shared.logEvent("Bluetooth central state: \(newState.rawValue)")
             if newState == .poweredOn {
+                if self.restoredByOS {
+                    self.restoredByOS = false
+                    if !self.userInitiatedDisconnect, self.hasKnownPanel { self.startScan() }
+                }
                 // Na abertura do app: pronto pra escanear quando a UI chamar startScan().
                 // Entrada 34 (revisão): se o Bluetooth VOLTOU (reset do iOS, liga/desliga na
                 // Central de Controle) depois de uma sessão, recomeça sozinho — antes ficava

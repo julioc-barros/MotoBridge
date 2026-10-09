@@ -176,9 +176,13 @@ public final class NavigationManager: NSObject, ObservableObject {
     /// Checagem em voo (mesmo papel do `isRerouting` — e os dois caminhos se excluem).
     private var isTrafficChecking = false
 
+    /// Entrada 37: acesso pelos atalhos da Siri (MotoBridgeIntents.swift).
+    public private(set) static weak var shared: NavigationManager?
+
     public init(bleManager: BLEManager) {
         self.bleManager = bleManager
         super.init()
+        Self.shared = self
         locationManager.delegate = self
         locationManager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
         locationManager.activityType = .automotiveNavigation
@@ -379,6 +383,9 @@ public final class NavigationManager: NSObject, ObservableObject {
             consecutiveReroutes = 0
             onRouteFixesSinceReroute = 0
             state = .navigating
+            resetVoiceProgress()
+            TripRecorder.shared.start(destination: destination.name)
+            VoiceGuide.shared.speak("Navegação iniciada\(destination.name.map { " para \($0)" } ?? "").", interrupt: true)
             // Entrada (25/29): começa a baixar os tiles de mapa real da rota (OSM, com
             // cache em disco — baixa até em background) — ver MapSnapshotCache.swift.
             MapSnapshotCache.shared.routeDidChange(firstRoute)
@@ -398,6 +405,8 @@ public final class NavigationManager: NSObject, ObservableObject {
     }
 
     public func stopNavigation() {
+        TripRecorder.shared.stop()
+        resetVoiceProgress()
         updateTimer?.invalidate()
         updateTimer = nil
         trafficCheckTimer?.invalidate()
@@ -486,6 +495,48 @@ public final class NavigationManager: NSObject, ObservableObject {
                             speedKmh: speedKmh,
                             crossDestDisOverride: distToManeuver,
                             step: nextStep)
+        announceVoice(stepIndex: currentStepIndex, step: nextStep, distance: distToManeuver)
+    }
+
+    // MARK: - Voz (entrada 37)
+
+    private var voiceStepIndex = -1
+    private var voiceStage = 0
+
+    private func resetVoiceProgress() {
+        voiceStepIndex = -1
+        voiceStage = 0
+    }
+
+    /// Avisos falados por manobra: ~800 m, ~250 m e "agora" (≤60 m). Cada estágio fala uma
+    /// vez por passo; começar já perto de uma curva pula os estágios mais distantes.
+    private func announceVoice(stepIndex: Int, step: MKRoute.Step, distance: CLLocationDistance) {
+        if stepIndex != voiceStepIndex {
+            voiceStepIndex = stepIndex
+            voiceStage = 0
+        }
+        let instruction = step.instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !instruction.isEmpty, distance.isFinite else { return }
+        func rounded(_ meters: Double, to unit: Double) -> Int {
+            max(Int(unit), Int((meters / unit).rounded() * unit))
+        }
+        func lowerFirst(_ text: String) -> String {
+            guard let first = text.first else { return text }
+            return first.lowercased() + text.dropFirst()
+        }
+        if distance <= 60 {
+            guard voiceStage < 3 else { return }
+            voiceStage = 3
+            VoiceGuide.shared.speak(instruction, interrupt: true)
+        } else if distance <= 250 {
+            guard voiceStage < 2 else { return }
+            voiceStage = 2
+            VoiceGuide.shared.speak("Em \(rounded(distance, to: 50)) metros, \(lowerFirst(instruction))")
+        } else if distance <= 800 {
+            guard voiceStage < 1 else { return }
+            voiceStage = 1
+            VoiceGuide.shared.speak("Em \(rounded(distance, to: 100)) metros, \(lowerFirst(instruction))")
+        }
     }
 
     private func advanceStepIfNeeded(location: CLLocation) {
@@ -498,6 +549,9 @@ public final class NavigationManager: NSObject, ObservableObject {
     }
 
     private func finishArrival() {
+        TripRecorder.shared.stop()
+        VoiceGuide.shared.speak("Você chegou ao destino.", interrupt: true)
+        resetVoiceProgress()
         state = .arrived
         updateTimer?.invalidate()
         updateTimer = nil
@@ -683,6 +737,8 @@ public final class NavigationManager: NSObject, ObservableObject {
         route = newRoute
         steps = newRoute.steps.filter { !$0.instructions.isEmpty || $0 === newRoute.steps.last }
         currentStepIndex = 0
+        resetVoiceProgress()
+        VoiceGuide.shared.speak("Rota recalculada.", repeatGap: 20)
         cacheRouteCoords(newRoute)
         offRouteStreak = 0
         // Rota nova = medição de trânsito velha não vale mais (era da rota anterior).
@@ -843,6 +899,7 @@ extension NavigationManager: CLLocationManagerDelegate {
         guard let last = locations.last else { return }
         Task { @MainActor in
             self.lastLocation = last
+            if self.state == .navigating { TripRecorder.shared.add(last) }
             // Desliza a janela de tiles de mapa real (no-op em background/sem rota).
             if self.state == .navigating {
                 MapSnapshotCache.shared.locationDidUpdate(last.coordinate)

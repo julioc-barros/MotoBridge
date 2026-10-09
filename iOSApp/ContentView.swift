@@ -8,7 +8,7 @@ import UIKit
 /// rua se o TestFlight realmente entregou o build novo. Formato: entrada do changelog
 /// (ESTADO_DO_PROJETO.md) + data. ATUALIZAR SEMPRE que subir um lote novo.
 enum AppBuildInfo {
-    static let label = "entrada 36 — 08/10/2026"
+    static let label = "entrada 37 — 08/10/2026"
 }
 
 /// Logo vetorial do MotoBridge (entrada 30): arco de ponte + seta de navegação,
@@ -72,11 +72,16 @@ struct ContentView: View {
             // experimento do cmd 49) provaram que o painel jamais envia telemetria via
             // BLE — o fluxo real é o inverso (celular→painel). Detalhe no
             // ESTADO_DO_PROJETO.md.
+            // Entrada 37: voz, avisos, saúde da sessão e diário de viagem.
+            SettingsTab()
+                .tabItem { Label("Ajustes", systemImage: "slider.horizontal.3") }
+
             DebugTab()
                 .tabItem { Label("Debug", systemImage: "ladybug") }
         }
         .onAppear {
             navigation.requestAuthorization()
+            AlertCenter.shared.requestAuthorizationIfNeeded()
         }
         .onChange(of: navigation.state) { newState in
             switch newState {
