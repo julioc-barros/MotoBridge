@@ -24,6 +24,7 @@ struct SettingsTab: View {
                 healthSection
                 tripsSection
             }
+            .themedList()
             .navigationTitle("Ajustes")
             .onAppear { trips.refreshTrips() }
             .sheet(item: $sharedFile) { file in
@@ -36,8 +37,11 @@ struct SettingsTab: View {
 
     private var voiceSection: some View {
         Section {
+            Toggle("Som ligado (voz e avisos sonoros)", isOn: $voice.soundEnabled)
             Toggle("Falar as instruções da rota", isOn: $voice.enabled)
+                .disabled(!voice.soundEnabled)
             Toggle("Falar avisos de conexão", isOn: $voice.alertsEnabled)
+                .disabled(!voice.soundEnabled)
             VStack(alignment: .leading) {
                 Text("Volume da voz")
                 Slider(value: $voice.volume, in: 0.2...1.0)
@@ -47,11 +51,13 @@ struct SettingsTab: View {
             } label: {
                 Label("Testar voz", systemImage: "speaker.wave.2")
             }
+            .disabled(!voice.soundEnabled)
             Button {
                 voice.speak(StatusSummary.spoken(), force: true, interrupt: true, repeatGap: 0)
             } label: {
                 Label("Falar o status agora", systemImage: "text.bubble")
             }
+            .disabled(!voice.soundEnabled)
             if let last = voice.lastSpoken {
                 Text("Última frase: \(last)")
                     .font(.caption)
@@ -60,7 +66,7 @@ struct SettingsTab: View {
         } header: {
             Text("Voz (capacete / alto-falante)")
         } footer: {
-            Text("O áudio sai pela saída que o iPhone estiver usando. Pareie o interfone do capacete em Ajustes → Bluetooth e confira a \"rota de áudio\" no log depois de tocar em Testar voz. A música baixa enquanto a frase toca.")
+            Text("Som DESLIGADO por padrão: nada é falado nem toca. Ligue a chave acima para testar. O áudio sai pela saída que o iPhone estiver usando. Pareie o interfone do capacete em Ajustes → Bluetooth e confira a \"rota de áudio\" no log depois de tocar em Testar voz. A música baixa enquanto a frase toca.")
         }
     }
 

@@ -8,7 +8,7 @@ import UIKit
 /// rua se o TestFlight realmente entregou o build novo. Formato: entrada do changelog
 /// (ESTADO_DO_PROJETO.md) + data. ATUALIZAR SEMPRE que subir um lote novo.
 enum AppBuildInfo {
-    static let label = "entrada 37 — 08/10/2026"
+    static let label = "entrada 39 — 09/10/2026"
 }
 
 /// Logo vetorial do MotoBridge (entrada 30): arco de ponte + seta de navegação,
@@ -49,24 +49,51 @@ struct MotoBridgeLogo: View {
     }
 }
 
+@MainActor
 struct ContentView: View {
     @EnvironmentObject private var ble: BLEManager
     @EnvironmentObject private var navigation: NavigationManager
+    @ObservedObject private var health = SessionHealth.shared
 
-    /// Modo painel (Fase 1/PanelView): entra SOZINHO quando uma navegação começa (fluxo do
-    /// plano: buscar destino → PanelView → ReplayKit captura → painel mostra) e sai com um
-    /// toque na própria PanelView (sem encerrar a navegação — dá pra voltar pelo botão da
-    /// aba Navegação). `fullScreenCover` em vez de `sheet`: precisa cobrir 100% da tela,
-    /// porque a tela INTEIRA é o que o painel espelha.
+    /// Modo painel: tela cheia que o painel da moto espelha — `PanelView` (mapa) durante a
+    /// navegação, `HomePanelView` (página inicial da entrada 39) nas outras horas. Abre SOZINHO
+    /// quando uma navegação começa ou quando o espelhamento sobe, e fecha com um toque na
+    /// própria tela (sem encerrar nada — volta pelo botão "Mostrar no painel"). `fullScreenCover`
+    /// em vez de `sheet`: precisa cobrir 100% da tela, porque a tela INTEIRA é o que o painel
+    /// espelha.
     @State private var showPanelView = false
+    /// O usuário fechou o modo painel nesta sessão de espelhamento: não reabrir sozinho a cada
+    /// mudança de estado (zera quando o espelhamento cai).
+    @State private var panelDismissed = false
+    @State private var showSplash = true
 
     var body: some View {
+        ZStack {
+            tabs
+            if showSplash {
+                SplashView()
+                    .transition(.opacity)
+                    .zIndex(1)
+            }
+        }
+        .tint(Theme.accent)
+        .task {
+            try? await Task.sleep(nanoseconds: 1_600_000_000)
+            withAnimation(.easeOut(duration: 0.45)) { showSplash = false }
+        }
+    }
+
+    private var tabs: some View {
         TabView {
-            ConnectionTab()
+            ConnectionTab(onShowPanel: openPanel)
                 .tabItem { Label("Conexão", systemImage: "antenna.radiowaves.left.and.right") }
 
             NavigationTab(showPanelView: $showPanelView)
                 .tabItem { Label("Navegação", systemImage: "location.north.line") }
+
+            // Entrada 39: hodômetro, abastecimentos e estatísticas da moto.
+            GarageTab(onShowPanel: openPanel)
+                .tabItem { Label("Moto", systemImage: "gauge.with.dots.needle.67percent") }
 
             // Aba Telemetria removida na entrada 31: 27 testes de campo (incluindo o
             // experimento do cmd 49) provaram que o painel jamais envia telemetria via
@@ -81,6 +108,7 @@ struct ContentView: View {
         }
         .onAppear {
             navigation.requestAuthorization()
+            navigation.startPassiveUpdates()
             AlertCenter.shared.requestAuthorizationIfNeeded()
         }
         .onChange(of: navigation.state) { newState in
@@ -88,137 +116,235 @@ struct ContentView: View {
             case .navigating:
                 showPanelView = true
             case .idle, .arrived, .error:
-                showPanelView = false
+                // Fim da navegação: com o espelhamento de pé, volta pra página inicial da
+                // moto (a menos que o usuário a tenha fechado); sem espelhamento, fecha.
+                showPanelView = health.mirrorUpSince != nil && !panelDismissed
             default:
                 break
             }
         }
+        .onChange(of: health.mirrorUpSince) { since in
+            if since != nil {
+                if !panelDismissed { showPanelView = true }
+            } else {
+                panelDismissed = false
+                if navigation.state != .navigating { showPanelView = false }
+            }
+        }
         .fullScreenCover(isPresented: $showPanelView) {
-            PanelView(onExit: { showPanelView = false })
-                // Repassado explicitamente: a propagação de environmentObject pra
-                // sheets/covers tem histórico de falhas em versões do SwiftUI — e sem
-                // ele a PanelView crasharia no primeiro acesso.
-                .environmentObject(navigation)
+            PanelHost(onExit: {
+                panelDismissed = true
+                showPanelView = false
+            })
+            // Repassado explicitamente: a propagação de environmentObject pra
+            // sheets/covers tem histórico de falhas em versões do SwiftUI — e sem
+            // ele a PanelView crasharia no primeiro acesso.
+            .environmentObject(navigation)
+        }
+    }
+
+    private func openPanel() {
+        panelDismissed = false
+        showPanelView = true
+    }
+}
+
+/// Escolhe o que o painel mostra: mapa na navegação, página inicial no resto.
+private struct PanelHost: View {
+    @EnvironmentObject private var navigation: NavigationManager
+    let onExit: () -> Void
+
+    var body: some View {
+        if navigation.state == .navigating || navigation.state == .searchingRoute {
+            PanelView(onExit: onExit)
+        } else {
+            HomePanelView(onExit: onExit)
         }
     }
 }
 
 // MARK: - Conexão
 
+@MainActor
 private struct ConnectionTab: View {
     @EnvironmentObject private var ble: BLEManager
     @EnvironmentObject private var hotspotConfig: HotspotConfig
     @EnvironmentObject private var mirrorBridge: MirrorBridgeClient
+    @ObservedObject private var health = SessionHealth.shared
+    let onShowPanel: () -> Void
 
     var body: some View {
         NavigationView {
-            List {
-                // Entrada 30: logo + identificador do build (pedido: "número da build em
-                // algum lugar para eu identificar" — confere na rua se o TestFlight
-                // entregou o build novo).
-                Section {
-                    HStack(spacing: 14) {
-                        MotoBridgeLogo()
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("MotoBridge").font(.title3.bold())
-                            Text(AppBuildInfo.label)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .padding(.vertical, 4)
-                }
-                Section("Status") {
-                    LabeledContent("Estado", value: describe(ble.state))
-                    if let status = ble.handshakeStatus {
-                        LabeledContent("Rede (cmd 80)", value: describeBuildNet(status))
-                    }
-                }
-                Section("Ponte WiFi (mirror)") {
-                    // Entrada 32: modo padrão agora é "Rede da moto" — o celular entra
-                    // no AP do painel (não depende de internet, diferente do Hotspot
-                    // Pessoal, que o iOS derruba sozinho sem rede celular).
-                    Picker("Modo", selection: $hotspotConfig.bridgeMode) {
-                        ForEach(WifiBridgeMode.allCases) { mode in
-                            Text(mode.label).tag(mode)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    // Entrada 34: o modo muda o phoneType do cmd 48 (iPhone na rede da moto,
-                    // Android no hotspot), que só vale numa conexão nova — trocar com o
-                    // painel conectado reinicia a conexão.
-                    .onChange(of: hotspotConfig.bridgeMode) { newMode in
-                        guard isBusy else { return }
-                        FrameLogger.shared.logEvent("UI: modo da ponte trocado pra \(newMode.label) com conexão ativa — reiniciando a conexão")
-                        ble.userRequestedFullRestart()
-                    }
-                    if hotspotConfig.bridgeMode == .motoNet {
-                        if let hint = ble.motoNetHint {
-                            Text(hint)
-                                .font(.callout.weight(.semibold))
-                                .foregroundStyle(.blue)
-                        }
-                        if hotspotConfig.hasPanelNetwork {
-                            copyableRow("WiFi da moto", hotspotConfig.panelSSID)
-                            copyableRow("Senha", hotspotConfig.panelPassword)
-                        }
-                        // Entrada 34: passo a passo do fluxo do app oficial de iPhone — a
-                        // moto oferece a rede dela (só faz isso quando o celular se anuncia
-                        // como iPhone, o que a 0.34 passou a fazer neste modo).
-                        Text("1. Hotspot Pessoal DESLIGADO e Wi-Fi do iPhone ligado.\n2. Conectar ao painel: a moto oferece a rede dela. Com app instalado pelo Sideloadly (conta Apple gratuita) o iPhone NÃO mostra o aviso \"Deseja conectar?\" — entre à mão: Ajustes → Wi-Fi → Outra… → nome e senha acima (WPA2/WPA3), só na 1ª vez; depois o iPhone lembra e entra sozinho.\n3. Volte pro app: o espelhamento liga sozinho quando o iPhone estiver na rede da moto (a rede não tem internet, é normal).\nSe não ligar, exporte o log: ele mostra qual caminho de rede foi testado.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        TextField("SSID do Hotspot Pessoal", text: $hotspotConfig.ssid)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                        SecureField("Senha do Hotspot Pessoal", text: $hotspotConfig.password)
-                        // Entrada 34 (log de 29/09): iPhone no WiFi do trabalho + Hotspot
-                        // ligado → ao sair do alcance desse WiFi o hotspot se reconfigurou
-                        // e o painel perdeu a imagem no meio do trajeto.
-                        Text("Com o Hotspot Pessoal, o iPhone não pode estar conectado a outro Wi-Fi (casa/trabalho): ao sair do alcance dele o hotspot reinicia e o painel perde a imagem. Antes de sair, desconecte/esqueça essa rede — ou use \"Rede da moto\".")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                    }
-                    LabeledContent("Ponte mirror", value: describe(mirrorBridge.status))
-                }
-                Section {
-                    Button(action: { ble.startScan() }) {
-                        Label("Conectar ao painel", systemImage: "bolt.horizontal.circle")
-                    }
-                    .disabled(isBusy)
-
-                    Button(role: .destructive, action: {
-                        FrameLogger.shared.logEvent("UI: usuário tocou o botão \"Desconectar\"")
-                        ble.disconnect()
-                    }) {
-                        Label("Desconectar", systemImage: "xmark.circle")
-                    }
-
-                    // 25º teste: no campo, a única saída pra uma sessão travada era matar
-                    // o app inteiro. Este botão faz o mesmo por dentro (fecha as portas de
-                    // mirror → painel derruba a sessão → re-anuncia BLE → scan do zero).
-                    Button(action: { ble.userRequestedFullRestart() }) {
-                        Label("Reiniciar conexão (reset completo)", systemImage: "arrow.clockwise.circle")
-                    }
-
-                    // Revisão da entrada 34: o app só reconecta no painel memorizado (outro
-                    // painel por perto — moto de amigo — é ignorado). Pra trocar de painel:
-                    if let otherPanel = ble.ignoredOtherPanelName {
-                        Text("Outro painel por perto (\(otherPanel)) foi ignorado: o app só conecta no painel memorizado. Trocou de painel? Toque em \"Esquecer painel memorizado\".")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                    }
-                    if ble.hasKnownPanel {
-                        Button(action: { ble.forgetKnownPanel() }) {
-                            Label("Esquecer painel memorizado", systemImage: "minus.circle")
-                        }
-                    }
-                }
-                // Seção explicativa do scan (UUID 6967 / fallback por nome) removida na
-                // entrada 30 — o histórico técnico segue em ESTADO_DO_PROJETO.md.
+            ThemedScroll {
+                heroCard
+                statusCard
+                bridgeCard
+                actionsCard
             }
             .navigationTitle("MotoBridge")
+            .navigationBarTitleDisplayMode(.inline)
+        }
+        .navigationViewStyle(.stack)
+    }
+
+    // MARK: Cartões
+
+    /// Entrada 39: ilustração + logo + estado — a "porta de entrada" do app.
+    private var heroCard: some View {
+        ZStack(alignment: .bottomLeading) {
+            MotoHeroArt().equatable()
+            LinearGradient(colors: [Color.clear, Color.black.opacity(0.7)], startPoint: .center, endPoint: .bottom)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 12) {
+                    MotoBridgeLogo(size: 48)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("MotoBridge")
+                            .font(.system(size: 26, weight: .heavy, design: .rounded))
+                            .foregroundStyle(.white)
+                        Text(AppBuildInfo.label)
+                            .font(.system(size: 12, weight: .medium, design: .rounded))
+                            .foregroundStyle(.white.opacity(0.7))
+                    }
+                }
+                StatusPill(text: heroStatusText, color: heroStatusColor)
+            }
+            .padding(16)
+        }
+        .frame(height: 220)
+        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).stroke(Theme.cardStroke, lineWidth: 1))
+    }
+
+    private var heroStatusText: String {
+        if health.apDeaf { return "Wi-Fi do painel travou" }
+        if let since = health.mirrorUpSince {
+            return "Espelhando · \(StatusSummary.duration(Date().timeIntervalSince(since)))"
+        }
+        switch ble.state {
+        case .idle: return "Desconectado"
+        case .scanning: return "Procurando o painel…"
+        case .connecting, .discoveringServices, .handshaking: return "Conectando…"
+        case .connected: return "Painel conectado"
+        case .connectedMirrorOnly: return "Só espelhamento"
+        case .disconnected: return "Desconectado"
+        }
+    }
+
+    private var heroStatusColor: Color {
+        if health.apDeaf { return Theme.bad }
+        if health.mirrorUpSince != nil { return Theme.good }
+        switch ble.state {
+        case .connected, .connectedMirrorOnly: return Theme.good
+        case .scanning, .connecting, .discoveringServices, .handshaking: return Theme.warn
+        case .idle, .disconnected: return Theme.bad
+        }
+    }
+
+    private var statusCard: some View {
+        Card(title: "Status", systemImage: "dot.radiowaves.left.and.right") {
+            InfoRow(label: "Estado", value: describe(ble.state))
+            if let status = ble.handshakeStatus {
+                InfoRow(label: "Rede (cmd 80)", value: describeBuildNet(status))
+            }
+            InfoRow(label: "Ponte mirror", value: describe(mirrorBridge.status))
+        }
+    }
+
+    private var bridgeCard: some View {
+        Card(title: "Ponte Wi-Fi (mirror)", systemImage: "wifi") {
+            // Entrada 32: modo padrão agora é "Rede da moto" — o celular entra no AP do
+            // painel (não depende de internet, diferente do Hotspot Pessoal, que o iOS
+            // derruba sozinho sem rede celular).
+            Picker("Modo", selection: $hotspotConfig.bridgeMode) {
+                ForEach(WifiBridgeMode.allCases) { mode in
+                    Text(mode.label).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            // Entrada 34: o modo muda o phoneType do cmd 48 (iPhone na rede da moto, Android no
+            // hotspot), que só vale numa conexão nova — trocar com o painel conectado reinicia
+            // a conexão.
+            .onChange(of: hotspotConfig.bridgeMode) { newMode in
+                guard isBusy else { return }
+                FrameLogger.shared.logEvent("UI: modo da ponte trocado pra \(newMode.label) com conexão ativa — reiniciando a conexão")
+                ble.userRequestedFullRestart()
+            }
+            if hotspotConfig.bridgeMode == .motoNet {
+                if let hint = ble.motoNetHint {
+                    Text(hint)
+                        .font(.system(size: 15, weight: .semibold, design: .rounded))
+                        .foregroundStyle(Theme.accent)
+                }
+                if hotspotConfig.hasPanelNetwork {
+                    copyableRow("WiFi da moto", hotspotConfig.panelSSID)
+                    copyableRow("Senha", hotspotConfig.panelPassword)
+                }
+                // Entrada 34: passo a passo do fluxo do app oficial de iPhone — a moto oferece
+                // a rede dela (só faz isso quando o celular se anuncia como iPhone, o que a
+                // 0.34 passou a fazer neste modo).
+                Text("1. Hotspot Pessoal DESLIGADO e Wi-Fi do iPhone ligado.\n2. Conectar ao painel: a moto oferece a rede dela. Com app instalado pelo Sideloadly (conta Apple gratuita) o iPhone NÃO mostra o aviso \"Deseja conectar?\" — entre à mão: Ajustes → Wi-Fi → Outra… → nome e senha acima (WPA2/WPA3), só na 1ª vez; depois o iPhone lembra e entra sozinho.\n3. Volte pro app: o espelhamento liga sozinho quando o iPhone estiver na rede da moto (a rede não tem internet, é normal).\nSe não ligar, exporte o log: ele mostra qual caminho de rede foi testado.")
+                    .font(.system(size: 12, design: .rounded))
+                    .foregroundStyle(.white.opacity(0.55))
+            } else {
+                TextField("SSID do Hotspot Pessoal", text: $hotspotConfig.ssid)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .cardField()
+                SecureField("Senha do Hotspot Pessoal", text: $hotspotConfig.password)
+                    .cardField()
+                // Entrada 34 (log de 29/09): iPhone no WiFi do trabalho + Hotspot ligado → ao
+                // sair do alcance desse WiFi o hotspot se reconfigurou e o painel perdeu a
+                // imagem no meio do trajeto.
+                Text("Com o Hotspot Pessoal, o iPhone não pode estar conectado a outro Wi-Fi (casa/trabalho): ao sair do alcance dele o hotspot reinicia e o painel perde a imagem. Antes de sair, desconecte/esqueça essa rede — ou use \"Rede da moto\".")
+                    .font(.system(size: 12, design: .rounded))
+                    .foregroundStyle(Theme.warn)
+            }
+        }
+    }
+
+    private var actionsCard: some View {
+        Card(title: "Ações", systemImage: "bolt.horizontal.circle") {
+            Button(action: { ble.startScan() }) {
+                Label("Conectar ao painel", systemImage: "bolt.horizontal.circle.fill")
+            }
+            .buttonStyle(PrimaryButtonStyle())
+            .disabled(isBusy)
+            .opacity(isBusy ? 0.45 : 1)
+
+            Button(action: onShowPanel) {
+                Label("Mostrar página inicial no painel", systemImage: "rectangle.on.rectangle")
+            }
+            .buttonStyle(SecondaryButtonStyle())
+
+            // 25º teste: no campo, a única saída pra uma sessão travada era matar o app
+            // inteiro. Este botão faz o mesmo por dentro (fecha as portas de mirror → painel
+            // derruba a sessão → re-anuncia BLE → scan do zero).
+            Button(action: { ble.userRequestedFullRestart() }) {
+                Label("Reiniciar conexão (reset completo)", systemImage: "arrow.clockwise.circle")
+            }
+            .buttonStyle(SecondaryButtonStyle(color: Theme.warn))
+
+            Button(action: {
+                FrameLogger.shared.logEvent("UI: usuário tocou o botão \"Desconectar\"")
+                ble.disconnect()
+            }) {
+                Label("Desconectar", systemImage: "xmark.circle")
+            }
+            .buttonStyle(SecondaryButtonStyle(color: Theme.bad))
+
+            // Revisão da entrada 34: o app só reconecta no painel memorizado (outro painel por
+            // perto — moto de amigo — é ignorado). Pra trocar de painel:
+            if let otherPanel = ble.ignoredOtherPanelName {
+                Text("Outro painel por perto (\(otherPanel)) foi ignorado: o app só conecta no painel memorizado. Trocou de painel? Toque em \"Esquecer painel memorizado\".")
+                    .font(.system(size: 12, design: .rounded))
+                    .foregroundStyle(Theme.warn)
+            }
+            if ble.hasKnownPanel {
+                Button(action: { ble.forgetKnownPanel() }) {
+                    Label("Esquecer painel memorizado", systemImage: "minus.circle")
+                }
+                .buttonStyle(SecondaryButtonStyle(color: .white.opacity(0.7)))
+            }
         }
     }
 
@@ -226,11 +352,11 @@ private struct ConnectionTab: View {
     /// colar em Ajustes → Wi-Fi → Outra…).
     private func copyableRow(_ title: String, _ value: String) -> some View {
         HStack {
-            LabeledContent(title, value: value)
+            InfoRow(label: title, value: value)
             Button {
                 UIPasteboard.general.string = value
             } label: {
-                Image(systemName: "doc.on.doc")
+                Image(systemName: "doc.on.doc").foregroundStyle(Theme.accent)
             }
             .buttonStyle(.borderless)
         }
@@ -300,15 +426,20 @@ private struct NavigationTab: View {
 
     var body: some View {
         NavigationView {
-            VStack(spacing: 0) {
-                if navigation.state == .idle {
-                    searchSection
-                } else {
-                    activeNavigationSection
+            ZStack {
+                Theme.background
+                VStack(spacing: 0) {
+                    if navigation.state == .idle {
+                        searchSection
+                    } else {
+                        activeNavigationSection
+                    }
                 }
             }
             .navigationTitle("Navegação")
+            .navigationBarTitleDisplayMode(.inline)
         }
+        .navigationViewStyle(.stack)
         .sheet(isPresented: $showMapPicker) {
             MapPinPicker()
                 // Repasse explícito — mesma ressalva do fullScreenCover da ContentView
@@ -335,8 +466,9 @@ private struct NavigationTab: View {
     private var searchSection: some View {
         VStack {
             TextField("Buscar endereço ou lugar", text: $query)
-                .textFieldStyle(.roundedBorder)
-                .padding()
+                .cardField()
+                .padding(.horizontal)
+                .padding(.top, 8)
                 // Entrada 26 (25º teste): sugestões em TEMPO REAL a cada tecla, via
                 // MKLocalSearchCompleter (mesmo motor do app Mapas) — antes cada tecla
                 // disparava uma MKLocalSearch completa, lenta e sem ranking de "enquanto
@@ -375,6 +507,14 @@ private struct NavigationTab: View {
                         } label: {
                             Label("Escolher destino no mapa", systemImage: "mappin.and.ellipse")
                         }
+                    }
+                }
+                // Entrada 39: paradas perto de você (posto, restaurante, farmácia…).
+                if navigation.searchSuggestions.isEmpty {
+                    Section {
+                        NearbyCard()
+                            .listRowInsets(EdgeInsets())
+                            .listRowBackground(Color.clear)
                     }
                 }
                 if navigation.searchSuggestions.isEmpty, !savedPlaces.places.isEmpty {
@@ -460,6 +600,7 @@ private struct NavigationTab: View {
                     }
                 }
             }
+            .themedList()
 
             // Entrada 27 (pedido do 25º teste): trânsito/rota alternativa atrás de config.
             Toggle(isOn: $navigation.trafficRoutingEnabled) {
@@ -511,32 +652,61 @@ private struct NavigationTab: View {
     }
 
     private var activeNavigationSection: some View {
-        VStack(spacing: 16) {
+        ThemedScroll {
             switch navigation.state {
             case .searchingRoute:
-                ProgressView("Calculando rota…")
+                Card {
+                    HStack(spacing: 10) {
+                        ProgressView().tint(Theme.accent)
+                        Text("Calculando rota…").foregroundStyle(.white)
+                    }
+                }
             case .navigating:
                 if let info = navigation.lastSentInfo {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(navigation.destinationName ?? "Destino").font(.headline)
-                        Text(info.roadName).font(.subheadline)
-                        LabeledContent("Próxima manobra", value: "\(info.crossDestDis) m")
-                        LabeledContent("Restante", value: "\(info.remainDis) m")
-                        // Entrada 31 (lote B): horário de chegada — mesmo valor que o
-                        // painel mostra (ver NavigationManager.arrivalTime).
-                        if let arrival = navigation.arrivalTime {
-                            LabeledContent("Chegada", value: arrival.formatted(date: .omitted, time: .shortened))
+                    Card(title: navigation.destinationName ?? "Destino", systemImage: "location.fill") {
+                        Text(info.roadName.isEmpty ? "Navegando…" : info.roadName)
+                            .font(.system(size: 17, weight: .semibold, design: .rounded))
+                            .foregroundStyle(.white)
+                        HStack(spacing: 12) {
+                            StatTile(value: Fmt.distance(Double(info.crossDestDis)), label: "próxima manobra", color: Theme.accent)
+                            StatTile(value: Fmt.distance(Double(info.remainDis)), label: "restante")
+                            // Entrada 31 (lote B): horário de chegada — mesmo valor que o painel
+                            // mostra (ver NavigationManager.arrivalTime).
+                            StatTile(value: navigation.arrivalTime.map { $0.formatted(date: .omitted, time: .shortened) } ?? "—",
+                                     label: "chegada")
                         }
-                        LabeledContent("Velocidade", value: "\(info.speedKmh) km/h")
+                        InfoRow(label: "Velocidade", value: "\(info.speedKmh) km/h")
+                        if let after = navigation.pendingFinalName {
+                            InfoRow(label: "Depois da parada", value: after, valueColor: Theme.accent)
+                        }
                     }
-                    .padding()
                 } else {
-                    ProgressView("Aguardando localização…")
+                    Card {
+                        HStack(spacing: 10) {
+                            ProgressView().tint(Theme.accent)
+                            Text("Aguardando localização…").foregroundStyle(.white)
+                        }
+                    }
                 }
             case .arrived:
-                Text("Chegou ao destino 🏁").font(.headline)
+                Card(title: "Chegou", systemImage: "flag.checkered") {
+                    Text("Chegou ao destino 🏁")
+                        .font(.system(size: 20, weight: .bold, design: .rounded))
+                        .foregroundStyle(.white)
+                    // Entrada 39: era uma parada no caminho — retoma a viagem pro destino final.
+                    if let after = navigation.pendingFinalName {
+                        Button {
+                            Task { await navigation.resumeAfterStop() }
+                        } label: {
+                            Label("Retomar viagem para \(after)", systemImage: "arrow.triangle.turn.up.right.diamond.fill")
+                        }
+                        .buttonStyle(PrimaryButtonStyle())
+                    }
+                }
             case .error(let message):
-                Text("Erro: \(message)").foregroundStyle(.red)
+                Card(title: "Erro", systemImage: "exclamationmark.triangle.fill") {
+                    Text(message).foregroundStyle(Theme.bad)
+                }
             default:
                 EmptyView()
             }
@@ -546,41 +716,42 @@ private struct NavigationTab: View {
                     showPanelView = true
                 } label: {
                     Label("Mostrar no painel", systemImage: "map.fill")
-                        .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent)
-                .padding(.horizontal)
+                .buttonStyle(PrimaryButtonStyle())
+
+                // Entrada 39: paradas ao longo da rota.
+                NearbyCard()
 
                 // Entrada 30: salvar o destino atual como favorito — aqui porque neste
                 // momento a coordenada já está resolvida e comprovadamente certa (a rota
                 // foi traçada até ela).
-                if let coordinate = navigation.destinationCoordinate,
+                if navigation.pendingFinalDestination == nil,
+                   let coordinate = navigation.destinationCoordinate,
                    let name = navigation.destinationName {
                     if savedPlaces.contains(name: name) {
                         Label("Destino salvo", systemImage: "star.fill")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
+                            .font(.system(size: 14, design: .rounded))
+                            .foregroundStyle(.white.opacity(0.6))
                     } else {
                         Button {
                             savedPlaces.add(name: name, coordinate: coordinate)
                         } label: {
                             Label("Salvar destino", systemImage: "star")
                         }
+                        .buttonStyle(SecondaryButtonStyle(color: Theme.warn))
                     }
                 }
             }
 
-            Button(role: .destructive) {
+            Button {
                 navigation.stopNavigation()
             } label: {
                 Label("Encerrar navegação", systemImage: "xmark.circle")
             }
-            .padding()
-
+            .buttonStyle(SecondaryButtonStyle(color: Theme.bad))
             // Disclaimer do crossCode heurístico removido na entrada 30 (pedido: "quero
             // apenas usar") — o aviso técnico segue em NavigationManager.swift.
         }
-        .padding()
     }
 }
 
@@ -649,6 +820,7 @@ private struct DebugTab: View {
                     }
                 }
             }
+            .themedList()
             .navigationTitle("Debug")
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {

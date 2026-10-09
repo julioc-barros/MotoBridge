@@ -23,17 +23,20 @@ targets:
         # Entrada 30: versão de marketing acompanha a entrada do changelog (0.<entrada>.0)
         # pra dar um segundo lugar de conferência (TestFlight) além do rótulo em
         # AppBuildInfo (ContentView.swift) — que é o principal, visível na aba Conexão.
-        MARKETING_VERSION: "0.37.0"
+        MARKETING_VERSION: "0.39.0"
         CURRENT_PROJECT_VERSION: "1"
         SWIFT_VERSION: "5.9"
         TARGETED_DEVICE_FAMILY: "1" # só iPhone
         # Assinatura automática — o CI/Fastlane preenche DEVELOPMENT_TEAM via env var.
         CODE_SIGN_STYLE: Automatic
         CODE_SIGN_ENTITLEMENTS: iOSApp/MotoBridge.entitlements
+        # Entrada 39: ícone do app (Assets.xcassets/AppIcon).
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     info:
       path: iOSApp/Info.plist
       properties:
-        UILaunchScreen: {}
+        UILaunchScreen:
+          UIColorName: LaunchBackground
         # Deixa o Documents do app visível no app Arquivos (Files) e no Finder/iTunes —
         # é como o log exportado pela aba Debug (FrameLogger) fica acessível sem precisar
         # de Xcode/Mac conectado, só pelo compartilhamento nativo do iOS.

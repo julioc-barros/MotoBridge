@@ -28,6 +28,8 @@ import MotoBridgeProtocol
 /// plano: "um toque discreto sai do modo".
 struct PanelView: View {
     @EnvironmentObject private var navigation: NavigationManager
+    /// Entrada 39: pinos das paradas (posto, restaurante…) pesquisadas no caminho.
+    @ObservedObject private var along = AlongRoute.shared
     /// Chamado no toque de saída — o dono do estado de apresentação é o ContentView.
     let onExit: () -> Void
 
@@ -70,7 +72,8 @@ struct PanelView: View {
             PanelMapView(
                 route: navigation.route,
                 location: navigation.lastLocation,
-                showsTraffic: navigation.trafficRoutingEnabled
+                showsTraffic: navigation.trafficRoutingEnabled,
+                pins: along.results
             )
 
             if let info = navigation.lastSentInfo {
@@ -83,6 +86,21 @@ struct PanelView: View {
                     HStack(alignment: .bottom) {
                         arrivalBar(info: info)
                         Spacer()
+                        // Entrada 39: indo até uma parada — lembra o destino final.
+                        if let after = navigation.pendingFinalName {
+                            VStack(alignment: .trailing, spacing: 0) {
+                                Text("depois").font(.system(size: 15, weight: .medium)).foregroundStyle(.gray)
+                                Text(after)
+                                    .font(.system(size: 24, weight: .bold, design: .rounded))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.6)
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .frame(maxWidth: 300)
+                            .background(Self.cardBackground)
+                        }
                     }
                 }
                 .padding(16)
@@ -231,6 +249,8 @@ private struct PanelMapView: UIViewRepresentable {
     /// inócua caso a base OSM seja revertida; o indicador "+X min trânsito" e a troca
     /// automática de rota (MKDirections) continuam funcionando normalmente.
     let showsTraffic: Bool
+    /// Entrada 39: paradas pesquisadas (pinos laranja com o ícone da categoria).
+    let pins: [AlongRoute.Place]
 
     func makeUIView(context: Context) -> MKMapView {
         let map = MKMapView()
@@ -275,6 +295,19 @@ private struct PanelMapView: UIViewRepresentable {
             context.coordinator.renderedRoute = route
         }
 
+        let pinIDs = pins.map(\.id)
+        if context.coordinator.renderedPinIDs != pinIDs {
+            map.removeAnnotations(map.annotations.filter { $0 is PinAnnotation })
+            for place in pins {
+                let pin = PinAnnotation()
+                pin.coordinate = place.coordinate
+                pin.title = place.name
+                pin.symbol = place.category.symbol
+                map.addAnnotation(pin)
+            }
+            context.coordinator.renderedPinIDs = pinIDs
+        }
+
         if let location {
             // "De cabeça pra cima": rumo atual quando o GPS tem confiança (course >= 0);
             // senão mantém o último rumo aplicado em vez de pular pro norte (evita a
@@ -299,7 +332,21 @@ private struct PanelMapView: UIViewRepresentable {
 
     final class Coordinator: NSObject, MKMapViewDelegate {
         var renderedRoute: MKRoute?
+        var renderedPinIDs: [String] = []
         var lastHeading: CLLocationDirection = 0
+
+        func mapView(_ mapView: MKMapView, viewFor annotation: MKAnnotation) -> MKAnnotationView? {
+            guard let pin = annotation as? PinAnnotation else { return nil } // posição do usuário: padrão
+            let id = "pin"
+            let view = (mapView.dequeueReusableAnnotationView(withIdentifier: id) as? MKMarkerAnnotationView)
+                ?? MKMarkerAnnotationView(annotation: pin, reuseIdentifier: id)
+            view.annotation = pin
+            view.markerTintColor = .systemOrange
+            view.glyphImage = UIImage(systemName: pin.symbol)
+            view.titleVisibility = .visible
+            view.displayPriority = .required
+            return view
+        }
 
         func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
             if let tileOverlay = overlay as? MKTileOverlay {
@@ -313,4 +360,9 @@ private struct PanelMapView: UIViewRepresentable {
             return renderer
         }
     }
+}
+
+/// Pino de parada no mapa do painel (entrada 39).
+private final class PinAnnotation: MKPointAnnotation {
+    var symbol = "mappin"
 }

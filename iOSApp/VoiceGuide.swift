@@ -15,10 +15,20 @@ import Foundation
 public final class VoiceGuide: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     public static let shared = VoiceGuide()
 
+    private static let soundKey = "motobridge.sound.master"
     private static let enabledKey = "motobridge.voice.enabled"
     private static let alertsKey = "motobridge.voice.alerts"
     private static let volumeKey = "motobridge.voice.volume"
 
+    /// Entrada 38 — CHAVE MESTRE DE SOM (padrão: DESLIGADA, pedido do Julio em 09/10: nenhum
+    /// som por enquanto, com fone pareado ou não). Desligada: não fala, não ativa a sessão de
+    /// áudio e as notificações saem sem som. Ligue em Ajustes.
+    @Published public var soundEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(soundEnabled, forKey: Self.soundKey)
+            if !soundEnabled { stop() }
+        }
+    }
     /// Fala as instruções da rota (vire à direita…).
     @Published public var enabled: Bool {
         didSet { UserDefaults.standard.set(enabled, forKey: Self.enabledKey) }
@@ -39,6 +49,7 @@ public final class VoiceGuide: NSObject, ObservableObject, AVSpeechSynthesizerDe
 
     private override init() {
         let defaults = UserDefaults.standard
+        soundEnabled = defaults.object(forKey: Self.soundKey) as? Bool ?? false
         enabled = defaults.object(forKey: Self.enabledKey) as? Bool ?? true
         alertsEnabled = defaults.object(forKey: Self.alertsKey) as? Bool ?? true
         let savedVolume = defaults.object(forKey: Self.volumeKey) as? Double ?? 1.0
@@ -52,6 +63,7 @@ public final class VoiceGuide: NSObject, ObservableObject, AVSpeechSynthesizerDe
     /// segundos (o tick de navegação roda a cada 3s).
     public func speak(_ text: String, force: Bool = false, interrupt: Bool = false,
                       repeatGap: TimeInterval = 8) {
+        guard soundEnabled else { return }
         guard force || enabled else { return }
         let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }

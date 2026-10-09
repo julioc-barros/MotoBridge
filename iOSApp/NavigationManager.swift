@@ -71,6 +71,15 @@ public final class NavigationManager: NSObject, ObservableObject {
     /// só o delegate de localização escreve aqui.
     @Published public private(set) var lastLocation: CLLocation?
 
+    /// Entrada 39: rumo da bússola (graus, 0 = norte verdadeiro quando disponível). Alimenta o
+    /// painel inicial da moto. nil = sem leitura.
+    @Published public private(set) var heading: CLLocationDirection?
+
+    /// Entrada 39: destino FINAL guardado enquanto a navegação vai até uma parada (posto,
+    /// restaurante…). Ao chegar na parada, "Retomar viagem" traça a rota até ele.
+    @Published public private(set) var pendingFinalDestination: MKMapItem?
+    public var pendingFinalName: String? { pendingFinalDestination?.name }
+
     private let locationManager = CLLocationManager()
     private weak var bleManager: BLEManager?
     private var steps: [MKRoute.Step] = []
@@ -186,6 +195,7 @@ public final class NavigationManager: NSObject, ObservableObject {
         locationManager.delegate = self
         locationManager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
         locationManager.activityType = .automotiveNavigation
+        locationManager.headingFilter = 3
         searchCompleter.delegate = self
         searchCompleter.resultTypes = [.address, .pointOfInterest]
         observeAppLifecycle()
@@ -227,6 +237,8 @@ public final class NavigationManager: NSObject, ObservableObject {
     /// tentarmos trocar a fonte de frames; sem isso ligado, não há nada de útil a fazer
     /// aqui (ver ressalva no topo desta seção).
     private func handleDidEnterBackground() {
+        // Entrada 39: GPS/bússola "de painel" só em primeiro plano (bateria).
+        if state != .navigating, state != .searchingRoute { stopPassiveUpdates() }
         guard state == .navigating, MirrorVideoPipeline.shared.hasDeliveredVideo else { return }
         FrameLogger.shared.logEvent("NavigationManager: app foi pra background com navegação ativa e mirror já ligado — ativando fallback de mapa sintético (MapFrameSource)")
         MirrorVideoPipeline.shared.enterSyntheticMode()
@@ -238,6 +250,7 @@ public final class NavigationManager: NSObject, ObservableObject {
     /// `MirrorVideoPipeline.handleForeground()` (observador próprio, `didBecomeActive`)
     /// cuida de reiniciar a captura ReplayKit de verdade separadamente.
     private func handleWillEnterForeground() {
+        startPassiveUpdates()
         MapFrameSource.shared.stop()
         MirrorVideoPipeline.shared.exitSyntheticMode()
     }
@@ -269,6 +282,51 @@ public final class NavigationManager: NSObject, ObservableObject {
     /// Status atual da autorização de localização — publicado pra ContentView mostrar o
     /// aviso/atalho pros Ajustes quando não for `.authorizedAlways` (entrada 28).
     @Published public private(set) var locationAuthStatus: CLAuthorizationStatus = .notDetermined
+
+    // MARK: - GPS/bússola passivos (entrada 39)
+
+    /// Liga localização + bússola SEM navegação, só pro painel inicial da moto (velocidade,
+    /// altitude, bússola, hodômetro). Só em primeiro plano; sem background e com filtro de 5 m.
+    public func startPassiveUpdates() {
+        guard state != .navigating, state != .searchingRoute else { return }
+        // Chegada/parada com a tela bloqueada (ou via Siri): não religa GPS em background.
+        guard UIApplication.shared.applicationState != .background else { return }
+        let auth = locationManager.authorizationStatus
+        guard auth == .authorizedAlways || auth == .authorizedWhenInUse else { return }
+        locationManager.allowsBackgroundLocationUpdates = false
+        locationManager.desiredAccuracy = kCLLocationAccuracyBest
+        // Sem filtro de distância: parado, o iOS precisa seguir entregando fixes pra velocidade zerar.
+        locationManager.distanceFilter = kCLDistanceFilterNone
+        locationManager.startUpdatingLocation()
+        if CLLocationManager.headingAvailable() { locationManager.startUpdatingHeading() }
+    }
+
+    public func stopPassiveUpdates() {
+        locationManager.stopUpdatingLocation()
+        locationManager.stopUpdatingHeading()
+    }
+
+    // MARK: - Paradas no caminho (entrada 39)
+
+    /// Navega até uma parada (posto, restaurante…) guardando o destino atual (ou o final já
+    /// guardado) pra retomar depois.
+    public func navigateToStop(_ stop: MKMapItem) async {
+        let finalDest = pendingFinalDestination ?? destinationItem
+        await startNavigation(to: stop)
+        if state == .navigating {
+            if let finalDest, finalDest !== stop { pendingFinalDestination = finalDest }
+        } else if let finalDest, finalDest !== stop {
+            // Falhou traçar até a parada (sem rede/rota): volta pro destino que já tinha.
+            await startNavigation(to: finalDest)
+        }
+    }
+
+    /// Depois da parada: volta a navegar pro destino final guardado.
+    public func resumeAfterStop() async {
+        guard let finalDest = pendingFinalDestination else { return }
+        pendingFinalDestination = nil
+        await startNavigation(to: finalDest)
+    }
 
     // MARK: - Busca de destino
 
@@ -433,9 +491,12 @@ public final class NavigationManager: NSObject, ObservableObject {
         isRerouting = false
         lastRerouteAt = nil
         arrivalTime = nil
+        pendingFinalDestination = nil
+        AlongRoute.shared.clear()
         state = .idle
         MapSnapshotCache.shared.setPrefetchPaused(false)
         MapSnapshotCache.shared.routeDidChange(nil)
+        startPassiveUpdates()
     }
 
     // MARK: - Tracking
@@ -459,7 +520,10 @@ public final class NavigationManager: NSObject, ObservableObject {
             locationManager.pausesLocationUpdatesAutomatically = false
         }
         FrameLogger.shared.logEvent("NavigationManager: beginTracking — autorização \(auth.rawValue) (3=whenInUse, 4=always), updates em background \(locationManager.allowsBackgroundLocationUpdates ? "LIGADOS" : "DESLIGADOS")")
+        locationManager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
+        locationManager.distanceFilter = kCLDistanceFilterNone
         locationManager.startUpdatingLocation()
+        if CLLocationManager.headingAvailable() { locationManager.startUpdatingHeading() }
         updateTimer?.invalidate()
         // Mesma cadência do keepalive do handshake (3s) — suficiente pra UI de navegação,
         // sem inundar o BLE de escritas.
@@ -578,6 +642,7 @@ public final class NavigationManager: NSObject, ObservableObject {
         // Libera os tiles de mapa real — chegou, não precisa mais deles na memória.
         MapSnapshotCache.shared.setPrefetchPaused(false)
         MapSnapshotCache.shared.routeDidChange(nil)
+        startPassiveUpdates()
     }
 
     // MARK: - Recálculo de rota (entrada 26) — detecção + reroute
@@ -899,6 +964,7 @@ extension NavigationManager: CLLocationManagerDelegate {
         guard let last = locations.last else { return }
         Task { @MainActor in
             self.lastLocation = last
+            RideStats.shared.ingest(last)
             if self.state == .navigating { TripRecorder.shared.add(last) }
             // Desliza a janela de tiles de mapa real (no-op em background/sem rota).
             if self.state == .navigating {
@@ -911,12 +977,20 @@ extension NavigationManager: CLLocationManagerDelegate {
 
     public nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
         Task { @MainActor in
+            // Entrada 39: com GPS passivo ligado em repouso, um erro de localização não pode
+            // derrubar a aba Navegação pro estado de erro — só vale com rota em andamento.
+            guard self.state == .navigating || self.state == .searchingRoute else { return }
             self.state = .error(error.localizedDescription)
             // Revisão da entrada 31: sem isto o horário de chegada ficava publicado
             // stale quando a navegação morre por erro de GPS (caminho que não passa
             // por stopNavigation/finishArrival).
             self.arrivalTime = nil
         }
+    }
+
+    public nonisolated func locationManager(_ manager: CLLocationManager, didUpdateHeading newHeading: CLHeading) {
+        let value = newHeading.trueHeading >= 0 ? newHeading.trueHeading : newHeading.magneticHeading
+        Task { @MainActor in self.heading = value >= 0 ? value : nil }
     }
 
     /// Log dedicado (não só o `logEvent` genérico do BLE) pra deixar claro, no log exportado
@@ -926,6 +1000,7 @@ extension NavigationManager: CLLocationManagerDelegate {
         let status = manager.authorizationStatus
         Task { @MainActor in
             self.locationAuthStatus = status
+            if status == .authorizedWhenInUse || status == .authorizedAlways { self.startPassiveUpdates() }
             FrameLogger.shared.logEvent("NavigationManager: autorização de localização mudou pra \(status.rawValue) (3=whenInUse, 4=always)")
         }
     }

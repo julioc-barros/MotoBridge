@@ -16,6 +16,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 }
 
 @main
+@MainActor
 struct MotoBridgeApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     /// Identificador estável do celular (COMMAND_EC_BTP_CLIENT_INFO). Gerado uma vez e
@@ -37,11 +38,15 @@ struct MotoBridgeApp: App {
         // Injeta o NavigationManager no fallback de mapa sintético (celular bloqueado) —
         // ver MapFrameSource.swift. Precisa da instância já criada acima.
         MapFrameSource.shared.configure(navigation: navManager)
+        // Entrada 39: visual único (tema escuro + barras) e bateria monitorada desde o início.
+        Theme.applyAppearance()
+        _ = DeviceStatus.shared
     }
 
     var body: some Scene {
         WindowGroup {
             ContentView()
+                .preferredColorScheme(.dark)
                 .environmentObject(ble)
                 .environmentObject(navigation)
                 .environmentObject(hotspotConfig)

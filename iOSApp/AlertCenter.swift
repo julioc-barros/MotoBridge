@@ -85,7 +85,7 @@ public final class AlertCenter: NSObject, UNUserNotificationCenterDelegate {
             let content = UNMutableNotificationContent()
             content.title = title
             content.body = body
-            content.sound = .default
+            content.sound = VoiceGuide.shared.soundEnabled ? .default : nil
             let request = UNNotificationRequest(identifier: "motobridge.\(key)",
                                                 content: content, trigger: nil)
             UNUserNotificationCenter.current().add(request) { error in
@@ -110,6 +110,7 @@ public final class AlertCenter: NSObject, UNUserNotificationCenterDelegate {
     public nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
                                                    willPresent notification: UNNotification,
                                                    withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
-        completionHandler([.banner, .sound])
+        // Entrada 38: sem som por padrão (chave mestra em Ajustes); a notificação já define o som.
+        completionHandler([.banner])
     }
 }
