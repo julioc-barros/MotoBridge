@@ -94,8 +94,16 @@ public final class FrameLogger: ObservableObject {
             direction: direction,
             command: command,
             commandName: Self.name(for: command),
-            hex: payload.map { String(format: "%02X", $0) }.joined(separator: " ")
+            hex: Self.maskedPayload(payload).map { String(format: "%02X", $0) }.joined(separator: " ")
         ))
+    }
+
+    /// Entrada 35: o log é exportado/compartilhado — payload JSON com `"pwd":"…"` (cmd 82 com a
+    /// senha do Hotspot, cmd 80 com a do AP do painel) sai com a senha trocada por `***`.
+    static func maskedPayload(_ payload: [UInt8]) -> [UInt8] {
+        guard let text = String(data: Data(payload), encoding: .utf8), text.contains("\"pwd\"") else { return payload }
+        let masked = text.replacingOccurrences(of: "\"pwd\"\\s*:\\s*\"[^\"]*\"", with: "\"pwd\":\"***\"", options: .regularExpression)
+        return Array(masked.utf8)
     }
 
     /// Loga um chunk cru de notificação BLE, antes de passar pelo assembler — útil pra

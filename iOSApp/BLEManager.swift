@@ -104,6 +104,25 @@ public final class BLEManager: NSObject, ObservableObject {
     /// a cada `motoNetRetryInterval` pro mesmo par IP-do-celular/alvo).
     private var lastMotoNetAttempt: (phoneIP: String, target: String, at: Date)?
     private static let motoNetRetryInterval: TimeInterval = 8.0
+
+    /// Entrada 35: nº da tentativa de identity-check neste IP do celular — gira o caminho de
+    /// rede (`MirrorBridgeClient.RouteStrategy`) e o IP-alvo. O log de 02/10 mostrou a
+    /// estratégia única da entrada 34 (Wi-Fi obrigatório) falhando 9 vezes igual.
+    private var motoNetAttempt: (phoneIP: String, count: Int)?
+    private static let motoNetStrategyKey = "motobridge.motonet.strategy"
+    /// Caminho que já foi ACEITO pelo painel (persiste entre sessões; começa por ele).
+    private var preferredMotoNetStrategy: MirrorBridgeClient.RouteStrategy? {
+        get { UserDefaults.standard.string(forKey: Self.motoNetStrategyKey).flatMap(MirrorBridgeClient.RouteStrategy.init(rawValue:)) }
+        set { UserDefaults.standard.set(newValue?.rawValue, forKey: Self.motoNetStrategyKey) }
+    }
+
+    /// Entrada 35 (Hotspot Pessoal): reenvio periódico do cmd 82 enquanto o painel não
+    /// entra no hotspot. Nos logs de 06/10 o BLE voltou mas o painel nunca reentrou no
+    /// hotspot (sem cmd 83 por 2–7 min) — o cmd 82 único foi perdido/ignorado.
+    private var wifiBridgeResendTimer: Timer?
+    private var wifiBridgeResendCount = 0
+    private static let wifiBridgeResendInterval: TimeInterval = 30
+    private static let wifiBridgeResendMax = 6
     /// Entrada 34 (revisão): identity-checks feitos pela heurística "o IP mudou depois da
     /// oferta" (IP fora da faixa conhecida da rede da moto) sem aceite, por IP do celular.
     /// A heurística também pega um Wi-Fi qualquer em que o iPhone entre depois (café,
@@ -638,6 +657,7 @@ public final class BLEManager: NSObject, ObservableObject {
         zombieKickCount += 1
         isZombieKickInProgress = true
         FrameLogger.shared.logEvent("Bug A: scan sem achados e listeners fechados — chute #\(zombieKickCount) na sessão zumbi (reabrindo listeners por 2.5s pra entregar o RST e forçar o painel a re-anunciar BLE)")
+        if zombieKickCount == 1 || zombieKickCount % 5 == 0 { logNetworkInterfaces("chute #\(zombieKickCount) na sessão zumbi") }
         MirrorStreamListener.shared.start()
         Timer.scheduledTimer(withTimeInterval: 2.5, repeats: false) { [weak self] _ in
             Task { @MainActor in
@@ -664,6 +684,8 @@ public final class BLEManager: NSObject, ObservableObject {
         didSeeCarNetworkOffer = false
         en0IPAtCarNetworkOffer = nil
         lastMotoNetAttempt = nil
+        motoNetAttempt = nil
+        stopWifiBridgeResend()
         loggedOnceKeys.removeAll()
         lastKnownPanelIP = nil
         motoNetHint = nil
@@ -761,7 +783,7 @@ public final class BLEManager: NSObject, ObservableObject {
         lastMirrorReconnectAttempt = Date()
         FrameLogger.shared.logEvent("reconnectMirrorBridge: mirror caiu com BLE ainda conectado — reabrindo listeners e reconectando identity-check em \(ip)")
         MirrorStreamListener.shared.start()
-        mirrorBridge.connect(toPanelIP: ip, requireWiFi: hotspotConfig?.bridgeMode == .motoNet && !ip.hasPrefix("172.20.10."))
+        mirrorBridge.connect(toPanelIP: ip, strategy: routeStrategy(forPanelIP: ip))
     }
 
     /// Ponto único de decisão quando a sessão de MIRROR morre (chamado pelo watchdog de
@@ -828,6 +850,7 @@ public final class BLEManager: NSObject, ObservableObject {
         isFullResetInProgress = true
         fullResetStartedAt = Date()
         FrameLogger.shared.logEvent("fullResetAndReconnect: RESET COMPLETO — \(reason). Fechando listeners de mirror (painel vai derrubar a sessão e re-anunciar BLE), zerando estado de sessão e reescaneando em 3s")
+        logNetworkInterfaces("reset completo")
         centralManager.stopScan()
         reconnectTimer?.invalidate()
         reconnectTimer = nil
@@ -896,10 +919,62 @@ public final class BLEManager: NSObject, ObservableObject {
         } else {
             FrameLogger.shared.logEvent("ponte em modo Hotspot Pessoal — mandando cmd 82 com o SSID do hotspot")
         }
+        logNetworkInterfaces("ao mandar o cmd 82")
+        sendHotspotAPInfo(config: config)
+        startWifiBridgeResend()
+    }
+
+    private func sendHotspotAPInfo(config: HotspotConfig) {
         let info = ECPWifiBridge.APInfo(auth: "WPA2", ssid: config.ssid, pwd: config.password, ip: nil)
         if let apInfoFrame = try? ECPWifiBridge.buildAPInfo(info) {
             send(apInfoFrame)
         }
+    }
+
+    /// Entrada 35: enquanto o painel não aparece no hotspot (sem cmd 83 e sem mirror), reenvia o
+    /// cmd 82 a cada 30s (até 6x) e registra se o hotspot do iPhone (`bridge100`) está no ar.
+    private func startWifiBridgeResend() {
+        stopWifiBridgeResend()
+        wifiBridgeResendTimer = Timer.scheduledTimer(withTimeInterval: Self.wifiBridgeResendInterval, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.wifiBridgeResendTick() }
+        }
+    }
+
+    private func stopWifiBridgeResend() {
+        wifiBridgeResendTimer?.invalidate()
+        wifiBridgeResendTimer = nil
+        wifiBridgeResendCount = 0
+    }
+
+    private func wifiBridgeResendTick() {
+        guard state == .connected, hotspotConfig?.bridgeMode == .hotspot, !userInitiatedDisconnect,
+              let config = hotspotConfig, config.isConfigured else {
+            stopWifiBridgeResend()
+            return
+        }
+        // O painel já entrou (cmd 83) ou o identity-check/mirror estão de pé → nada a reenviar.
+        if lastKnownPanelIP != nil || MirrorStreamListener.shared.isMirrorSessionAlive
+            || mirrorBridge.status == .connecting || mirrorBridge.status == .sentIdentity {
+            stopWifiBridgeResend()
+            return
+        }
+        wifiBridgeResendCount += 1
+        if wifiBridgeResendCount > Self.wifiBridgeResendMax {
+            FrameLogger.shared.logEvent("hotspot: painel não entrou no Hotspot Pessoal após \(Self.wifiBridgeResendMax) reenvios do cmd 82 — desisto de reenviar (confira o hotspot do iPhone: \"Permitir que outros entrem\" e a senha)")
+            stopWifiBridgeResend()
+            return
+        }
+        logNetworkInterfaces("painel ainda fora do hotspot, reenvio \(wifiBridgeResendCount)/\(Self.wifiBridgeResendMax)")
+        FrameLogger.shared.logEvent("hotspot: reenviando o cmd 82 (\(wifiBridgeResendCount)/\(Self.wifiBridgeResendMax)) — o painel ainda não reportou IP (cmd 83)")
+        sendHotspotAPInfo(config: config)
+    }
+
+    /// Entrada 35: foto das interfaces IPv4 do iPhone + se o Personal Hotspot está no ar
+    /// (`bridge100`). Decide, nos logs, se a falha é "o iPhone não transmite o hotspot" ou
+    /// "o painel não entra".
+    private func logNetworkInterfaces(_ context: String) {
+        let hotspotIP = NetworkDiagnostics.hotspotInterfaceIP()
+        FrameLogger.shared.logEvent("interfaces (\(context)): \(NetworkDiagnostics.interfacesSummary()) — Hotspot Pessoal do iPhone \(hotspotIP.map { "ATIVO em \($0)" } ?? "INATIVO (sem bridge)")")
     }
 
     /// Modo REDE DA MOTO (entrada 32; reescrito na entrada 34) — réplica do fluxo
@@ -969,20 +1044,63 @@ public final class BLEManager: NSObject, ObservableObject {
             if motoNetHint != hint { motoNetHint = hint }
             return
         }
-        if let last = lastMotoNetAttempt, last.phoneIP == phoneIP, last.target == target,
+        if let last = lastMotoNetAttempt, last.phoneIP == phoneIP,
            Date().timeIntervalSince(last.at) < Self.motoNetRetryInterval {
             return
         }
-        lastMotoNetAttempt = (phoneIP, target, Date())
+        // Entrada 35: gira caminho de rede e IP-alvo a cada tentativa (ver `motoNetAttempt`).
+        let order = Self.motoNetStrategyOrder(preferred: preferredMotoNetStrategy)
+        let index = motoNetAttempt?.phoneIP == phoneIP ? (motoNetAttempt?.count ?? 0) : 0
+        motoNetAttempt = (phoneIP, index + 1)
+        let strategy = order[index % order.count]
+        let candidates = motoNetTargetCandidates(phoneIP: phoneIP, knownPanelIP: knownPanelIPHere)
+        let chosenTarget = candidates.isEmpty ? target : candidates[(index / order.count) % candidates.count]
+        lastMotoNetAttempt = (phoneIP, chosenTarget, Date())
         if !onPanelNetwork {
             let previous = motoNetHeuristicAttempts?.phoneIP == phoneIP ? (motoNetHeuristicAttempts?.count ?? 0) : 0
             motoNetHeuristicAttempts = (phoneIP, previous + 1)
         }
-        FrameLogger.shared.logEvent("rede da moto: iPhone na rede do painel (en0=\(phoneIP)) — identity-check direto em \(target):10930 (connectByAp do app oficial, sem cmd 82)")
-        motoNetHint = "iPhone na rede da moto (\(phoneIP)) — ligando o espelhamento…"
+        if index % order.count == 0 { logNetworkInterfaces("rede da moto, ciclo \(index / order.count + 1)") }
+        FrameLogger.shared.logEvent("rede da moto: iPhone na rede do painel (en0=\(phoneIP)) — identity-check #\(index + 1) em \(chosenTarget):10930, caminho \"\(strategy.label)\" (connectByAp do app oficial, sem cmd 82)")
+        if index >= order.count, let detail = mirrorBridge.lastFailureDetail {
+            motoNetHint = "Entrei na rede da moto (\(phoneIP)) mas o painel não respondeu: \(detail). Tentando outros caminhos (#\(index + 1))… Se persistir, exporte o log."
+        } else {
+            motoNetHint = "iPhone na rede da moto (\(phoneIP)) — ligando o espelhamento…"
+        }
         // Abre os servidores TCP ANTES: o painel disca de volta logo após aceitar a identidade.
         MirrorStreamListener.shared.start()
-        mirrorBridge.connect(toPanelIP: target, requireWiFi: true)
+        mirrorBridge.connect(toPanelIP: chosenTarget, strategy: strategy)
+    }
+
+    /// Entrada 35: ordem dos caminhos de rede — o que já funcionou vem primeiro.
+    private static func motoNetStrategyOrder(preferred: MirrorBridgeClient.RouteStrategy?) -> [MirrorBridgeClient.RouteStrategy] {
+        var order: [MirrorBridgeClient.RouteStrategy] = [.avoidCellular, .rawBoundEn0, .localBind, .wifiRequired]
+        if let preferred, let i = order.firstIndex(of: preferred), i != 0 {
+            order.remove(at: i)
+            order.insert(preferred, at: 0)
+        }
+        return order
+    }
+
+    /// Entrada 35: IPs candidatos a "painel" na rede da moto — o já visto, os gateways que o
+    /// iOS reporta e os palpites .1/.2/.254 (o log de 02/10 nunca confirmou o 192.168.13.1).
+    private func motoNetTargetCandidates(phoneIP: String, knownPanelIP: String?) -> [String] {
+        var list: [String] = []
+        let prefix = Self.subnetPrefix(of: phoneIP)
+        if let knownPanelIP { list.append(knownPanelIP) }
+        for gateway in NetworkDiagnostics.shared.wifiGateways where prefix.map({ gateway.hasPrefix($0) }) ?? true {
+            list.append(gateway)
+        }
+        if let prefix { list += [prefix + "1", prefix + "2", prefix + "254"] }
+        var seen = Set<String>()
+        return list.filter { $0 != phoneIP && seen.insert($0).inserted }
+    }
+
+    /// Caminho de rede do identity-check numa recuperação (`reconnectMirrorBridge`/cmd 83):
+    /// rede da moto → o que já funcionou; hotspot → sem restrição.
+    private func routeStrategy(forPanelIP ip: String) -> MirrorBridgeClient.RouteStrategy {
+        guard hotspotConfig?.bridgeMode == .motoNet, !ip.hasPrefix("172.20.10.") else { return .plain }
+        return preferredMotoNetStrategy ?? .avoidCellular
     }
 
     /// Entrada 34 — reação a cada resposta do cmd 80 ("build net", ver
@@ -1082,6 +1200,11 @@ public final class BLEManager: NSObject, ObservableObject {
             return
         }
         hotspotConfig?.rememberPanelSubnet(fromPanelIP: panelIP)
+        // Entrada 35: guarda o caminho de rede que funcionou (próximas sessões começam por ele).
+        let worked = mirrorBridge.currentStrategy
+        if worked != .plain { preferredMotoNetStrategy = worked }
+        motoNetAttempt = nil
+        FrameLogger.shared.logEvent("rede da moto: caminho que funcionou = \"\(worked.label)\" (memorizado)")
         motoNetHint = "Espelhamento pela rede da moto ativo ✅"
         FrameLogger.shared.logEvent("rede da moto: identity-check ACEITO pelo painel em \(panelIP) — esperando ele discar nas 10920/21/22")
     }
@@ -1577,7 +1700,7 @@ extension BLEManager: CBPeripheralDelegate {
                     // Abre 10920/10921/10922 ANTES do identity check terminar — ver
                     // MirrorStreamListener.swift e ESTADO_DO_PROJETO.md seção 7.2.
                     MirrorStreamListener.shared.start()
-                    mirrorBridge.connect(toPanelIP: ip, requireWiFi: motoNet && !ip.hasPrefix("172.20.10."))
+                    mirrorBridge.connect(toPanelIP: ip, strategy: routeStrategy(forPanelIP: ip))
                 }
                 if frame.command == ECPCommand.deviceAuthAnnounce {
                     // 2026-09-10: logar supportFunction (bitmask, offset 68-71) — nunca lido

@@ -8,7 +8,7 @@ import UIKit
 /// rua se o TestFlight realmente entregou o build novo. Formato: entrada do changelog
 /// (ESTADO_DO_PROJETO.md) + data. ATUALIZAR SEMPRE que subir um lote novo.
 enum AppBuildInfo {
-    static let label = "entrada 34 — 01/10/2026"
+    static let label = "entrada 35 — 08/10/2026"
 }
 
 /// Logo vetorial do MotoBridge (entrada 30): arco de ponte + seta de navegação,
@@ -160,7 +160,7 @@ private struct ConnectionTab: View {
                         // Entrada 34: passo a passo do fluxo do app oficial de iPhone — a
                         // moto oferece a rede dela (só faz isso quando o celular se anuncia
                         // como iPhone, o que a 0.34 passou a fazer neste modo).
-                        Text("1. Hotspot Pessoal DESLIGADO e Wi-Fi do iPhone ligado.\n2. Conectar ao painel: a moto oferece a rede dela e o iPhone pergunta \"Deseja conectar-se à rede…?\" — aceite.\n3. Se o aviso não aparecer: Ajustes → Wi-Fi → Outra… → nome e senha acima (WPA2/WPA3). O iPhone lembra e entra sozinho nas próximas vezes.\nO espelhamento liga sozinho quando o iPhone estiver na rede da moto.")
+                        Text("1. Hotspot Pessoal DESLIGADO e Wi-Fi do iPhone ligado.\n2. Conectar ao painel: a moto oferece a rede dela. Com app instalado pelo Sideloadly (conta Apple gratuita) o iPhone NÃO mostra o aviso \"Deseja conectar?\" — entre à mão: Ajustes → Wi-Fi → Outra… → nome e senha acima (WPA2/WPA3), só na 1ª vez; depois o iPhone lembra e entra sozinho.\n3. Volte pro app: o espelhamento liga sozinho quando o iPhone estiver na rede da moto (a rede não tem internet, é normal).\nSe não ligar, exporte o log: ele mostra qual caminho de rede foi testado.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     } else {
