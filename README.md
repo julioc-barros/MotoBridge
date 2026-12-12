@@ -1,35 +1,87 @@
-# MotoBridge
+# MotoBridge — app de navegação e telemetria para painel BLE de moto (engenharia reversa do protocolo ECP)
 
-App próprio de navegação e telemetria para o painel BLE da Shineray Urban 150, usando um
-protocolo binário reverso-projetado (chamado aqui de "ECP") a partir da captura do
-tráfego real do painel. Conecta por BLE, autentica com o mesmo handshake observado na
-captura, manda navegação turn-by-turn (MapKit) e mostra a telemetria da moto no celular.
-Framing, comandos e frames de exemplo estão documentados nos comentários de
-`Sources/MotoBridgeProtocol/`.
+**MotoBridge** é um app de iPhone que conversa, via Bluetooth Low Energy (BLE), com o
+painel multimídia BLE de uma **Shineray Urban 150** e manda navegação turn-by-turn
+(MapKit) e telemetria para a tela da moto — sem depender do app oficial do fabricante.
+Para isso, foi necessário fazer a **engenharia reversa de um protocolo binário
+proprietário** (chamado aqui de **"ECP"**) a partir da captura real do tráfego BLE/WiFi
+entre o painel e o celular. Framing, comandos e frames de exemplo validados byte a byte
+estão documentados nos comentários de `Sources/MotoBridgeProtocol/` e nos testes de
+regressão em `Tests/MotoBridgeProtocolTests/`.
 
-> Esta pasta é a única parte pensada pra virar repositório Git. O material bruto da
-> engenharia reversa (relatório detalhado, fontes decompiladas, log de captura BLE) fica
-> fora dela de propósito — não deve ser publicado.
+> **Nota sobre o material de origem.** Esta pasta é a única parte do projeto pensada
+> para ser um repositório público. O material bruto da engenharia reversa (relatório
+> detalhado campo a campo, fontes decompiladas do app oficial, logs de captura BLE/WiFi)
+> fica fora dela de propósito — não é publicado aqui.
 
-## Estrutura
+## Sumário
+
+- [Como o protocolo ECP foi descoberto](#como-o-protocolo-ecp-foi-descoberto)
+- [Estrutura do repositório](#estrutura-do-repositório)
+- [O que já funciona vs. o que ainda é hipótese](#o-que-já-funciona-vs-o-que-ainda-é-hipótese)
+- [Como instalar e usar](#como-instalar-e-usar)
+- [Limitações conhecidas](#limitações-conhecidas)
+- [Pontos de melhoria / roadmap](#pontos-de-melhoria--roadmap)
+- [Sobre o autor](#sobre-o-autor)
+- [Licença](#licença)
+
+## Como o protocolo ECP foi descoberto?
+
+O painel BLE da Urban 150 não documenta nenhuma API pública — só existe o app oficial
+do fabricante, que fala com ele por um protocolo binário proprietário próprio. O caminho
+para entender esse protocolo foi puramente observacional, sem nenhuma documentação:
+
+1. **Captura de tráfego real.** Com o app oficial conectado normalmente ao painel, o
+   tráfego BLE foi capturado em um `btsnoop_hci.log` (log nativo de HCI/Bluetooth do
+   Android) e o tráfego WiFi do modo de espelhamento de tela em um `.pcap` (via
+   PCAPdroid). Esses dois logs são a fonte de verdade de todo o projeto — tudo que está
+   documentado nos comentários do código é inferido a partir de bytes reais que
+   trafegaram entre o painel e o celular, nunca de suposição.
+2. **Decompilação do app oficial.** Para confirmar (ou refutar) as hipóteses levantadas
+   só a partir dos bytes capturados, o APK do app oficial foi decompilado e as classes
+   relevantes (framing de pacote, builders de comando, handshake) foram lidas e
+   comparadas campo a campo com o que a captura mostrava.
+3. **Validação byte a byte.** Cada frame de exemplo usado como vetor de teste em
+   `Tests/MotoBridgeProtocolTests/` é um frame *realmente* capturado, não inventado — os
+   testes de regressão existem para garantir que qualquer mudança futura no framing/
+   checksum continue reproduzindo esses bytes exatos.
+4. **Separação do que é confirmado do que é hipótese.** Nem todo campo observado teve
+   seu significado confirmado contra o painel real (alguns comandos só foram vistos uma
+   vez, ou nunca foram exercitados em campo). O código marca explicitamente, em cada
+   comentário, o que foi *validado byte a byte* contra tráfego real e o que é *inferência
+   não confirmada* — ver a tabela da próxima seção.
+
+O resultado é o protocolo "ECP": um framing simples (marcador de início `$`, comando,
+tamanho, payload, checksum XOR, marcador de fim `\n`) com uma dúzia de comandos conhecidos
+(navegação, telemetria, clima, handshake, ponte WiFi para espelhamento de tela etc.).
+
+## Estrutura do repositório
 
 ```
 MotoBridge/
-├── Package.swift                  # pacote Swift puro (compila em Linux/macOS, sem CoreBluetooth)
+├── Package.swift                      # pacote Swift puro (compila em Linux/macOS, sem CoreBluetooth)
 ├── Sources/MotoBridgeProtocol/        # framing ECP, comandos, handshake, navegação, telemetria
-├── Tests/MotoBridgeProtocolTests/     # testes de regressão com os 7 frames reais capturados
-├── iOSApp/                        # camada CoreBluetooth/MapKit/SwiftUI (só compila com Xcode/iOS)
-│   ├── BLEManager.swift           # conexão BLE, handshake, envio/recebimento de frames
-│   ├── NavigationManager.swift    # MapKit -> COMMAND_NAVIGATE
-│   ├── TelemetryStore.swift       # COMMAND_VAN_REALTIME -> dados pra UI
-│   ├── ContentView.swift          # UI (conexão / navegação / telemetria)
-│   └── MotoBridgeApp.swift      # entry point
-├── project.yml                    # gera o .xcodeproj via XcodeGen (não precisa clicar no Xcode)
-├── .github/workflows/build.yml    # CI: testa o protocolo + compila o app iOS na nuvem
-└── fastlane/Fastfile              # esqueleto pra gerar um .ipa assinado via CI
+│   ├── ECPFrame.swift                 # framing + checksum (byte a byte, validado)
+│   ├── ECPCommand.swift               # tabela de comandos conhecidos (P2C/C2P)
+│   ├── ECPHandshake.swift             # handshake de conexão + ponte WiFi
+│   ├── ECPNavigation.swift            # turn-by-turn (cmd 20)
+│   ├── ECPTelemetry.swift             # telemetria do veículo (cmd 50)
+│   ├── ECPMirrorBridge.swift          # handshake do espelhamento de tela (porta 10930)
+│   └── ECPExtras.swift                # clima, GPS, altitude, mensagem genérica
+├── Tests/MotoBridgeProtocolTests/     # testes de regressão com frames reais capturados
+├── iOSApp/                            # camada CoreBluetooth/MapKit/SwiftUI (só compila com Xcode/iOS)
+│   ├── BLEManager.swift               # conexão BLE, handshake, envio/recebimento de frames
+│   ├── NavigationManager.swift        # MapKit -> COMMAND_NAVIGATE
+│   ├── TelemetryStore.swift           # COMMAND_VAN_REALTIME -> dados pra UI
+│   ├── MirrorVideoPipeline.swift      # espelhamento de tela (modo painel independente)
+│   ├── ContentView.swift              # UI (conexão / navegação / telemetria)
+│   └── MotoBridgeApp.swift            # entry point
+├── project.yml                        # gera o .xcodeproj via XcodeGen (não precisa abrir o Xcode à mão)
+├── .github/workflows/build.yml        # CI: testa o protocolo + compila o app iOS na nuvem
+└── fastlane/Fastfile                  # esqueleto pra gerar um .ipa assinado via CI (TestFlight)
 ```
 
-## O que já funciona vs. o que é palpite
+## O que já funciona vs. o que ainda é hipótese?
 
 | Parte | Status |
 |---|---|
@@ -39,141 +91,142 @@ MotoBridge/
 | `NavigationManager` (MapKit → cmd 20) | Implementado, mas o layout do payload do cmd 20 e o significado de `crossCode` **nunca foram confirmados** contra tráfego real — provável que os ícones no painel saiam errados até calibrar |
 | `TelemetryStore` (cmd 50) | Implementado com parser "ingênuo" (1 byte por campo) — **layout real não confirmado**, valores exibidos são só pra depuração |
 
-## Limitações da plataforma (iPhone) — leia antes de esperar demais do MVP
+## Como instalar e usar?
 
-Como o dispositivo escolhido é o iPhone pessoal, e não um Android dedicado, duas coisas
-que talvez pareçam simples não são possíveis do jeito que você imaginou:
+O app conecta por BLE ao painel, abre o modo de navegação (que calcula a rota com
+MapKit e manda os comandos turn-by-turn pro painel) e, opcionalmente, espelha a tela do
+iPhone para o painel por WiFi.
 
-1. **Ler dados do Google Maps/Waze enquanto eles navegam** (pra espelhar a rota deles no
-   painel) não é possível no iOS. No Android isso seria viável via `AccessibilityService`
-   (é como apps de espelhamento de notificação leem a tela de outros apps), mas o iOS não
-   tem equivalente — nenhum app terceiro consegue ler o conteúdo de outro app rodando.
-   Esse caminho está fechado independente de quanto esforço a gente colocar. A alternativa
-   real é o app calcular a própria rota (MapKit, que é o que `NavigationManager` já faz),
-   ou — se um dia quiser — usar a *API* do Google Maps/Waze pra pedir uma rota (não pra ler
-   a tela deles), que é uma implementação bem diferente e pode ser adicionada depois como
-   fonte alternativa de rota dentro do próprio app.
-2. **CarPlay de verdade** (aparecer como app oficial na tela do carro/moto) exige um
-   entitlement especial da Apple que só é concedido pra apps que integram com hardware
-   CarPlay certificado — não é algo que dá pra habilitar sozinho pra um painel DIY. Por
-   isso o app conversa com o painel via BLE direto (como o app original do fabricante do painel fazia),
-   não via CarPlay.
+### Pré-requisitos
 
-Ou seja: o MVP atual (BLE + MapKit + telemetria) é o caminho realista dentro do que o iOS
-permite. Se um dia trocar pra um Android dedicado só pra moto, aí sim dá pra reconsiderar
-ler Google Maps/Waze diretamente.
+- Um painel BLE compatível com o protocolo ECP aqui documentado (anuncia o UUID de
+  serviço `6967` e um nome local começando em `WSB_EC_`).
+- Um iPhone com iOS 16 ou mais recente.
+- Um dos três caminhos de build abaixo, já que compilar um app iOS exige Xcode (que só
+  roda em macOS) — isso é uma exigência da Apple, não algo que dá pra contornar. Mas não
+  significa que você precisa comprar um Mac.
 
-## Build sem Mac próprio
+### Build sem Mac próprio
 
-Compilar um app iOS exige o Xcode, que só roda em macOS — isso é uma exigência da Apple,
-não algo que dá pra contornar. Mas isso não significa que você precisa comprar um Mac.
-Três caminhos, do mais simples ao mais flexível:
+#### 1. CI na nuvem (já configurado neste projeto, recomendado)
 
-### 1. CI na nuvem (já configurado neste projeto, recomendado)
-
-O `.github/workflows/build.yml` já compila o app inteiro num runner macOS hospedado pela
-GitHub, de graça (dentro da cota gratuita de Actions). Basta subir esta pasta pra um
+O `.github/workflows/build.yml` já compila o app inteiro num runner macOS hospedado pelo
+GitHub, de graça (dentro da cota gratuita de Actions). Basta ter esta pasta num
 repositório no GitHub — a cada push, o job `build-ios` já confirma que o app compila,
-sem você tocar em nenhum Mac. Isso sozinho já serve pra pegar erros de compilação cedo.
+sem tocar em nenhum Mac.
 
-#### Instalar sem pagar o Developer Program (recomendado, grátis)
+**Instalar sem pagar o Apple Developer Program (grátis):**
 
-Todo push já gera um `.ipa` **não assinado** como artifact do job `build-ios`
-(`MotoBridge-unsigned-ipa`, baixável em Actions → clique na execução → seção
-Artifacts). Pra instalar esse `.ipa` no iPhone sem pagar nada, use um Apple ID grátis
-(o mesmo que você já usa no iPhone serve) com uma ferramenta de sideload que roda no
-Windows:
+Todo push gera um `.ipa` **não assinado** como artifact do job `build-ios`
+(`MotoBridge-unsigned-ipa`, baixável em Actions → a execução → seção Artifacts). Pra
+instalar esse `.ipa` no iPhone sem pagar nada, use um Apple ID grátis (o mesmo que você
+já usa no iPhone serve) com uma ferramenta de sideload que roda no Windows ou Mac:
 
 1. **Baixar o `.ipa`**: GitHub → aba Actions → última execução do workflow "MotoBridge
-   CI" (ou dispare uma manual) → job `build-ios` → seção Artifacts, no fim da página →
-   baixar `MotoBridge-unsigned-ipa` (vem como `.zip`, dentro tem o `.ipa`).
-2. **Instalar o Sideloadly** (Windows/Mac, grátis): https://sideloadly.io — baixa,
-   instala, abre.
-3. **Conectar o iPhone** no PC por cabo USB (a primeira vez precisa confiar no
-   computador, tela do iPhone pede isso).
-4. **No Sideloadly**: arrastar o `.ipa` baixado pra janela do programa, selecionar o
-   iPhone conectado, digitar seu Apple ID e senha (o Sideloadly usa isso só pra pedir
-   um certificado de desenvolvedor grátis da Apple — não precisa de conta paga) e
-   clicar em Start. Ele assina o app na hora com esse certificado grátis e instala.
-5. **No iPhone**: na primeira abertura, vai pedir pra confiar no desenvolvedor — Ajustes
-   → Geral → VPN e Gerenciamento de Dispositivo → confiar no seu Apple ID.
+   CI" (ou dispare uma manual) → job `build-ios` → seção Artifacts → baixar
+   `MotoBridge-unsigned-ipa` (vem como `.zip`, dentro tem o `.ipa`).
+2. **Instalar o Sideloadly** (Windows/Mac, grátis): https://sideloadly.io
+3. **Conectar o iPhone** no PC por cabo USB (a primeira vez pede pra confiar no
+   computador, direto na tela do iPhone).
+4. **No Sideloadly**: arraste o `.ipa` baixado pra janela do programa, selecione o
+   iPhone conectado, digite seu Apple ID e senha (usado só pra emitir um certificado de
+   desenvolvedor grátis da Apple — não precisa de conta paga) e clique em Start.
+5. **No iPhone**: na primeira abertura, confie no desenvolvedor em Ajustes → Geral → VPN
+   e Gerenciamento de Dispositivo.
 6. **Limitação a saber**: apps instalados assim com Apple ID grátis **expiram em 7
-   dias** — depois disso o app para de abrir e precisa repetir o passo 4 (o Sideloadly
-   lembra as configurações, é rápido). Alternativa pra não precisar repetir manualmente:
-   o **AltStore** (https://altstore.io) faz a mesma coisa mas com um app "AltServer"
-   que fica rodando no PC e renova o app sozinho, em segundo plano, sempre que o
-   iPhone estiver na mesma rede Wi-Fi do PC por alguns minutos a cada semana.
+   dias** — depois disso o app para de abrir e o passo 4 precisa ser repetido. O
+   **AltStore** (https://altstore.io) automatiza essa renovação em segundo plano.
 
-Esse caminho não usa `fastlane`, `match` nem nenhum secret do GitHub — só o job
-`build-ios`, que já está funcionando.
+**Alternativa paga: TestFlight** (sem o limite de 7 dias, Apple Developer Program,
+US$99/ano) — o job `deploy-testflight` e o `fastlane/Fastfile` já estão prontos; faltam
+só os secrets do repositório do GitHub (`APPLE_TEAM_ID`, `ASC_KEY_ID`, `ASC_ISSUER_ID`,
+`APP_STORE_CONNECT_API_KEY`, `MATCH_PASSWORD`, `MATCH_GIT_URL`,
+`MATCH_GIT_BASIC_AUTHORIZATION`) configurados em Settings → Secrets and variables →
+Actions, com uma conta Apple Developer paga ativa.
 
-#### Alternativa paga: TestFlight (sem o limite de 7 dias, mas custa US$99/ano)
+#### 2. Mac emprestado ou alugado por hora
 
-Se um dia quiser deixar de repetir o sideload a cada semana, o caminho é o Apple
-Developer Program pago. Job `deploy-testflight`, disparado manual em Actions → Run
-workflow, com conta Apple Developer paga já ativa — faltam estes passos (todos feitos
-no navegador, sem precisar de Mac):
+Para abrir o projeto no Xcode com interface gráfica (debugar visualmente, testar no
+simulador), sem CI: um Mac de alguém por algumas horas já basta, ou serviços como
+MacinCloud/AWS EC2 Mac instances alugam acesso remoto por hora/mês.
 
-1. **Registrar o bundle ID** `com.jcbarros.motobridge` em
-   https://developer.apple.com/account → Certificates, IDs & Profiles → Identifiers.
-2. **Criar o app no App Store Connect** (https://appstoreconnect.apple.com → Apps → +)
-   com esse mesmo bundle ID — precisa existir aí antes do primeiro upload do TestFlight.
-3. **Gerar uma API Key do App Store Connect**: App Store Connect → Users and Access →
-   Integrations → App Store Connect API → gerar chave com acesso "App Manager", baixar
-   o `.p8` (só é permitido baixar uma vez) e anotar o Key ID e o Issuer ID.
-4. **Criar um repositório git privado só pra guardar os certificados** do `match`
-   (pode ser bem pequeno/vazio, ex. `MotoBridge-certs`) — o `match` versiona os
-   certificados/provisioning profiles criptografados lá dentro.
-5. **Configurar os secrets do repositório** (Settings → Secrets and variables →
-   Actions, no repo `MotoBridge`):
-   - `APPLE_TEAM_ID` — Team ID, aparece em developer.apple.com/account (canto superior).
-   - `ASC_KEY_ID` e `ASC_ISSUER_ID` — do passo 3.
-   - `APP_STORE_CONNECT_API_KEY` — conteúdo do `.p8` do passo 3, em base64
-     (`base64 -i AuthKey_XXXX.p8 | pbcopy` no Mac, ou qualquer ferramenta de base64).
-   - `MATCH_PASSWORD` — uma senha nova, só sua, pra criptografar os certificados no
-     repo do passo 4 (guarde num gerenciador de senhas).
-   - `MATCH_GIT_URL` — URL do repo do passo 4 (ex.
-     `https://github.com/julioc-barros/MotoBridge-certs.git`).
-   - `MATCH_GIT_BASIC_AUTHORIZATION` — um Personal Access Token do GitHub (classic,
-     escopo `repo`) em base64 (`echo -n "usuario:token" | base64`), pra o CI conseguir
-     escrever no repo de certificados.
-6. **Primeira execução com `readonly: false`**: como ainda não existe nenhum certificado,
-   troque temporariamente `readonly: true` por `readonly: false` no `match(...)` do
-   `fastlane/Fastfile`, rode o workflow manual uma vez (isso faz o `match` criar o
-   certificado de distribuição e o provisioning profile "App Store" e salvá-los no repo
-   do passo 4), depois volte pra `readonly: true` e comite de novo — as próximas
-   execuções só reaproveitam o certificado já criado.
-7. **Disparar o workflow**: GitHub → aba Actions → "MotoBridge CI" → Run workflow. O job
-   `deploy-testflight` builda, assina e sobe automaticamente pro TestFlight.
-8. **No iPhone**: instalar o app TestFlight (App Store), aceitar o convite que chega no
-   e-mail associado à conta Apple Developer (ou se adicionar como tester interno em App
-   Store Connect → TestFlight), e instalar o build por lá. Builds do TestFlight ficam
-   válidos por 90 dias e são renovados a cada novo upload — nada do limite de 7 dias do
-   Apple ID grátis.
+#### 3. Conta Apple Developer — grátis vs. paga
 
-O `fastlane/Fastfile` já está pronto com esse fluxo (`match` tipo `appstore` +
-`build_app` + `upload_to_testflight`); só falta essas credenciais.
+- **Apple ID grátis**: assina e instala via AltStore/Sideloadly, mas expira a cada 7 dias.
+- **Apple Developer Program (US$99/ano)**: TestFlight (builds válidos por 90 dias,
+  renovados a cada upload) ou distribuição ad-hoc/enterprise — recomendado para uso
+  contínuo.
 
-### 2. Mac emprestado ou alugado por hora
+### Usando o app
 
-Se quiser abrir o projeto no Xcode com interface gráfica em algum momento (pra debugar
-visualmente, testar no simulador, etc.), sem CI: pedir emprestado um Mac de alguém por
-algumas horas basta — não precisa ser seu. Serviços como MacinCloud ou AWS EC2 Mac
-instances alugam acesso remoto a um Mac por hora/mês, útil só se quiser essa opção sem
-pedir emprestado.
+1. Abra o app com o painel ligado e próximo (BLE); toque em "Conectar ao painel".
+2. Depois de conectado (handshake concluído), use a aba de navegação para buscar um
+   destino — o app calcula a rota com MapKit e começa a mandar turn-by-turn pro painel.
+3. Para o espelhamento de tela: escolha entre "Hotspot Pessoal" (o iPhone cria a rede e
+   o painel entra nela) ou "Rede da moto" (o painel oferece a própria rede e o iPhone
+   entra nela) — a aba de Ajustes explica o passo a passo de cada modo.
+4. A aba Debug exporta um log completo da sessão (frames BLE enviados/recebidos, estado
+   da conexão, erros de rede) — útil para reportar um problema ou para quem quiser
+   continuar a engenharia reversa a partir de uma captura de campo real.
 
-### 3. Conta Apple Developer — grátis vs. paga
+## Limitações conhecidas
 
-Pra instalar o `.ipa` no seu iPhone (fora da App Store), duas opções:
+Como o dispositivo escolhido é o iPhone pessoal do desenvolvedor, e não um Android
+dedicado, duas coisas que talvez pareçam simples não são possíveis do jeito que se
+imaginaria:
 
-- **Apple ID grátis**: dá pra assinar o app e instalar via ferramentas como AltStore ou
-  Sideloadly, mas o app expira e precisa ser reinstalado a cada **7 dias**. Serve pra
-  testar, incômodo pra uso diário.
-- **Apple Developer Program (US$99/ano)**: assinatura válida por 1 ano, dá pra instalar
-  via TestFlight (mais estável, sem precisar reconectar no cabo a cada semana) ou
-  ad-hoc/enterprise. É o caminho recomendado se o app vai ficar de uso contínuo na moto.
+1. **Ler dados do Google Maps/Waze enquanto eles navegam** (para espelhar a rota deles
+   no painel) não é possível no iOS. No Android isso seria viável via
+   `AccessibilityService` (o mesmo mecanismo que apps de espelhamento de notificação
+   usam para ler a tela de outros apps), mas o iOS não tem equivalente — nenhum app
+   terceiro consegue ler o conteúdo de outro app rodando. A alternativa real é o próprio
+   app calcular a rota (MapKit, que é o que `NavigationManager` já faz) ou, no futuro,
+   usar a *API* do Google Maps/Waze para pedir uma rota (não para ler a tela deles) como
+   fonte alternativa dentro do próprio app.
+2. **CarPlay de verdade** (aparecer como app oficial na tela do carro/moto) exige um
+   entitlement especial da Apple concedido só a apps que integram com hardware CarPlay
+   certificado — não dá para habilitar por conta própria para um painel DIY. Por isso o
+   app conversa com o painel via BLE direto, como o app original do fabricante do painel
+   faz, e não via CarPlay.
 
-## Próximos passos técnicos (não bloqueiam o MVP, mas valem registrar)
+Outras limitações práticas, relacionadas ao uso de um iPhone pessoal sem entitlements de
+produção:
 
-- Capturar uma sessão real com navegação ativa (cmd 20) e telemetria ativa (cmd 50) pra
-  validar/corrigir `NavigationMana
+- Partes do protocolo (telemetria, navegação) ainda não foram validadas byte a byte
+  contra o painel real — ver a tabela de status acima.
+- Instalação fora da App Store (sideload) expira periodicamente, a menos que se pague o
+  Apple Developer Program.
+- O espelhamento de tela depende de o iPhone e o painel estarem na mesma rede WiFi local
+  — sair do alcance de qualquer um dos dois modos de ponte interrompe a imagem.
+
+## Pontos de melhoria / roadmap
+
+- Capturar uma sessão real com navegação ativa (cmd 20) e telemetria ativa (cmd 50) para
+  validar/corrigir `NavigationManager` e `TelemetryStore` contra o painel de verdade —
+  hoje os dois são a parte menos confirmada do protocolo.
+- Confirmar a semântica do comando `deviceAuthAnnounce` (cmd 89), observado na captura
+  mas nunca respondido pelo app atual.
+- Suporte a outros paineis/chips do mesmo fabricante que falem o mesmo protocolo ECP
+  (hoje o scan está calibrado especificamente para o padrão de nome/UUID observado na
+  Urban 150).
+- Explorar o uso da API oficial do Google Maps/Waze como fonte alternativa de rota,
+  dentro das limitações do iOS descritas acima.
+- Portar a camada `MotoBridgeProtocol` (que já é Swift puro, sem dependência de
+  CoreBluetooth) para outros alvos, como um companion app Android.
+
+## Sobre o autor
+
+**Julio** — desenvolvedor e pesquisador de engenharia reversa de protocolos e sistemas.
+Contato: [juliocbarros339@gmail.com](mailto:juliocbarros339@gmail.com) · GitHub:
+[github.com/julioc-barros](https://github.com/julioc-barros)
+
+Julio também mantém outros projetos de engenharia reversa, como o **MouseHub**. Se você
+trabalha com hardware proprietário sem documentação pública e quer entender como ele
+conversa com o mundo, sinta-se à vontade para abrir uma issue ou entrar em contato.
+
+## Licença
+
+Este projeto é distribuído sob a [licença MIT](LICENSE) — uso, cópia, modificação e
+redistribuição livres, com aviso de copyright preservado e sem garantias. Sugestões de
+licenciamento diferente (por exemplo, MIT + Commons Clause, restringindo revenda
+comercial direta) são bem-vindas via issue.

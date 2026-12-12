@@ -21,9 +21,11 @@ import MotoBridgeProtocol
 /// nunca era chamado, e a tela ficava em "scanning" indefinidamente.
 ///
 /// Reanalisando o `btsnoop_hci.log` real byte a byte (não só o relatório), o painel
-/// (endereço BLE `DD:0D:30:03:BD:B5`) na verdade anuncia:
-///   - Nome local: `WSB_EC_BDB5` (mesmo nome que aparece em Configurações → "Connect
-///     Bluetooth" no app oficial — confirmado também numa captura de tela real).
+/// (endereço BLE exemplo `AA:BB:CC:DD:EE:FF` — o MAC real varia por aparelho) na
+/// verdade anuncia:
+///   - Nome local: `WSB_EC_` + os 2 últimos bytes do MAC em hex, ex. `WSB_EC_EEFF`
+///     (mesmo padrão que aparece em Configurações → "Connect Bluetooth" no app
+///     oficial — confirmado também numa captura de tela real).
 ///   - UUID de serviço de 16 bits: `6967` (não é um UUID oficial da Bluetooth SIG, só
 ///     um valor arbitrário que esse chip usa no advertisement — comum em módulos BLE
 ///     chineses baratos).
@@ -55,7 +57,7 @@ public final class BLEManager: NSObject, ObservableObject {
     /// (só aparece depois de já estar conectado).
     static let advertisedServiceUUID = CBUUID(string: "6967")
     /// Nome local visto no mesmo advertisement e confirmado em Configurações do app
-    /// oficial ("Connect Bluetooth: WSB_EC_BDB5") — usado como fallback de correspondência
+    /// oficial ("Connect Bluetooth: WSB_EC_EEFF") — usado como fallback de correspondência
     /// caso o scan sem filtro de UUID seja necessário.
     static let expectedNamePrefix = "WSB_EC_"
     // UUIDs GATT confirmados na captura real (usados só depois de conectar)
@@ -224,8 +226,8 @@ public final class BLEManager: NSObject, ObservableObject {
     ///     resultado de scan com filtro de serviço quando o app não está ativo;
     ///  2. o painel só põe o UUID 6967 e o nome `WSB_EC_` no SCAN RESPONSE — o anúncio
     ///     principal (ADV_IND) leva só manufacturer data com o MAC (conferido no
-    ///     btsnoop_hci.log: ADV_IND = [0xFF dd0d3003bdb5]; SCAN_RSP = [0x03 6967,
-    ///     0x16 b360…, 0x09 "WSB_EC_BDB5"]), o que deixa até o scan COM filtro frágil
+    ///     btsnoop_hci.log: ADV_IND = [0xFF <6 bytes do MAC>]; SCAN_RSP = [0x03 6967,
+    ///     0x16 b360…, 0x09 "WSB_EC_<4 hex do MAC>"]), o que deixa até o scan COM filtro frágil
     ///     com o celular bloqueado.
     /// A saída canônica do iOS pra reconectar num aparelho JÁ CONHECIDO é a conexão
     /// pendente: `retrievePeripherals(withIdentifiers:)` + `connect()` — não expira, não
@@ -242,7 +244,7 @@ public final class BLEManager: NSObject, ObservableObject {
         }
     }
     /// Entrada 34 (2ª revisão): nome anunciado do painel memorizado (`WSB_EC_` + fim do
-    /// MAC, ex.: `WSB_EC_BDB5`). O identificador do iOS pode mudar (Redefinir Ajustes de
+    /// MAC, ex.: `WSB_EC_EEFF`). O identificador do iOS pode mudar (Redefinir Ajustes de
     /// Rede, cache do Bluetooth limpo) — sem o nome, o próprio painel do usuário passaria a
     /// ser ignorado como "outro painel" pra sempre.
     private static let knownPanelNameKey = "motobridge.panel.name"
@@ -931,7 +933,7 @@ public final class BLEManager: NSObject, ObservableObject {
         guard hotspotConfig?.bridgeMode == .hotspot else { return }
         guard !didOfferWifiBridge, let config = hotspotConfig, config.isConfigured else { return }
         didOfferWifiBridge = true
-        // Entrada 34 (log de 29/09): o iPhone estava no WiFi do trabalho (en0=10.0.0.155)
+        // Entrada 34 (log de 29/09): o iPhone estava em outra rede WiFi (ex.: en0=10.0.0.x)
         // E com o Hotspot Pessoal ligado; ao sair do alcance desse WiFi o hotspot se
         // reconfigurou e o painel perdeu a imagem 80s depois de sair, sem voltar. Deixa
         // isso explícito no log (o en0 com IP = iPhone associado a OUTRA rede WiFi).
@@ -1262,7 +1264,7 @@ public final class BLEManager: NSObject, ObservableObject {
     }
 
     /// Descoberto em 2026-09-08 (teste de campo + captura do app oficial fazendo
-    /// exatamente isso): o painel hospeda seu PRÓPRIO AP WiFi (SSID tipo `AP630_BDB5`,
+    /// exatamente isso): o painel hospeda seu PRÓPRIO AP WiFi (SSID tipo `AP630_EEFF`,
     /// senha fixa, WPA2) e manda essas credenciais no cmd 80 quando `status == 1` — uma
     /// variante nunca documentada antes (só conhecíamos -1 e 2). A hipótese anterior
     /// (celular sobe hotspot e manda pro painel via cmd 82) estava invertida: quem tem

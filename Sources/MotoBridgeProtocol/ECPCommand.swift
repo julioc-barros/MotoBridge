@@ -35,7 +35,7 @@ public enum ECPCommand {
     /// painel logo após a conexão, ANTES de qualquer resposta nossa. NÃO existe no APK
     /// decompilado (confirmado — não é um comando documentado pelo app oficial nesta
     /// versão). Payload observado (142 bytes): 2 bytes de prefixo (`67 AF`) + 2 bytes zero,
-    /// depois a string ASCII "CARBITDC0D3003BDB5" (o mesmo ID exibido no QR code de
+    /// depois a string ASCII "CARBITDC0D3003EEFF" (o mesmo ID exibido no QR code de
     /// pareamento do painel) padded com zeros, depois a string ASCII "ASDF!@#$asdf1234"
     /// (parece uma chave/senha padrão de fábrica do chip BLE) padded com zeros, e por fim
     /// alguns bytes de flag/status (`00 02 00 00 00 00 01 00...`) só com zeros depois.

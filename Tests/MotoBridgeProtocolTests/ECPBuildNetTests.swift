@@ -39,11 +39,11 @@ final class ECPBuildNetTests: XCTestCase {
 
     func testStatusCarProvidesNetwork_withCredentials() {
         // Payload do 7º teste de campo (2026-09-08), incluindo o "WAP2" com typo do firmware.
-        let json = "{\"status\":1,\"carNetDeviceInfo\":{\"ssid\":\"AP630_BDB5\",\"pwd\":\"88888888\",\"auth\":\"WAP2\",\"mac\":\"\",\"name\":\"\",\"mode\":0}}"
+        let json = "{\"status\":1,\"carNetDeviceInfo\":{\"ssid\":\"AP630_EEFF\",\"pwd\":\"88888888\",\"auth\":\"WAP2\",\"mac\":\"\",\"name\":\"\",\"mode\":0}}"
         let status = ECPHandshake.parseHandshakeStatus(Array(json.utf8))
         XCTAssertEqual(status?.buildNet, .carProvidesNetwork)
         XCTAssertEqual(status?.isAuthenticated, true)
-        XCTAssertEqual(status?.carNetDeviceInfo?.ssid, "AP630_BDB5")
+        XCTAssertEqual(status?.carNetDeviceInfo?.ssid, "AP630_EEFF")
         XCTAssertEqual(status?.carNetDeviceInfo?.pwd, "88888888")
     }
 

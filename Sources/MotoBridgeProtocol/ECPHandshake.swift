@@ -11,7 +11,7 @@ public enum ECPHandshake {
     /// Entrada 34: o valor MUDA o tipo de rede que o painel monta (ver `BuildNetStatus`):
     /// pra Android ele pede o hotspot do celular (status 2); um iPhone não consegue subir
     /// hotspot por API, então o fluxo iOS é o painel oferecer a rede própria (status 1 +
-    /// `carNetDeviceInfo`) — o "Deseja conectar à rede AP630_BDB5?" do app oficial.
+    /// `carNetDeviceInfo`) — o "Deseja conectar à rede AP630_EEFF?" do app oficial.
     public enum PhoneType: Int {
         case android = 0
         case ios = 1
@@ -59,7 +59,7 @@ public enum ECPHandshake {
     }
 
     /// Credenciais do AP que o PRÓPRIO painel sobe (descoberto em 2026-09-08, teste de
-    /// campo com foto do app oficial pedindo pra conectar em "AP630_BDB5"). Vem dentro da
+    /// campo com foto do app oficial pedindo pra conectar em "AP630_EEFF"). Vem dentro da
     /// resposta do cmd 80 quando `status == 1` — variante nunca documentada antes (só
     /// conhecíamos -1 e 2). Isso inverte a hipótese anterior: não é o celular que sobe um
     /// hotspot e manda credencial pro painel (cmd 82) — é o painel que já tem seu próprio

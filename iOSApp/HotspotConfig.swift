@@ -3,7 +3,7 @@ import Foundation
 /// Modo da ponte WiFi do mirror — entrada 32.
 ///
 /// `motoNet` (padrão): o CELULAR entra na rede do PAINEL (AP próprio tipo
-/// `AP630_BDB5`/`88888888`, anunciado no cmd 80 status==1 via `carNetDeviceInfo`).
+/// `AP630_EEFF`/`88888888`, anunciado no cmd 80 status==1 via `carNetDeviceInfo`).
 /// É o fluxo "connectByAp" do app oficial (`WifiNetworkOwner.tryConnectToServer` →
 /// IP do painel, porta 10930). Vantagem decisiva: a rede do painel não depende de
 /// internet — diferente do Hotspot Pessoal, que o iOS derruba sozinho sem rede
@@ -60,7 +60,7 @@ public final class HotspotConfig: ObservableObject {
 
     /// Último SSID do AP do painel visto no cmd 80 status==1 (`carNetDeviceInfo`) —
     /// persistido pra UI mostrar a dica de conexão manual mesmo antes do próximo
-    /// handshake (ex.: `AP630_BDB5`).
+    /// handshake (ex.: `AP630_EEFF`).
     @Published public private(set) var panelSSID: String {
         didSet { UserDefaults.standard.set(panelSSID, forKey: Keys.panelSSID) }
     }

@@ -4,12 +4,12 @@ import Network
 /// Diagnóstico de rede WiFi sem precisar de nenhuma entitlement especial — adicionado em
 /// 2026-09-08 a pedido do usuário, antes do próximo teste de campo, pra responder uma
 /// pergunta que os logs anteriores não conseguem responder sozinhos: "o celular REALMENTE
-/// entrou no AP630_BDB5 (seja pela `NEHotspotConfigurationManager`, seja manualmente pelo
+/// entrou no AP630_EEFF (seja pela `NEHotspotConfigurationManager`, seja manualmente pelo
 /// usuário em Ajustes), ou só acha que entrou?".
 ///
 /// `NEHotspotConfigurationManager.apply()` reporta sucesso/falha da CHAMADA em si, não
 /// necessariamente do estado real da interface WiFi depois. E ler o SSID atual (pra
-/// confirmar que é AP630_BDB5 mesmo) exigiria a entitlement `com.apple.developer.
+/// confirmar que é AP630_EEFF mesmo) exigiria a entitlement `com.apple.developer.
 /// networking.wifi-info` — a mesma que é suspeita de estar faltando no provisionamento
 /// via sideload (ver MotoBridge.entitlements). Mas o ENDEREÇO IP atribuído à interface
 /// `en0` (WiFi) NÃO exige entitlement nenhuma: é só `getifaddrs()`, POSIX puro. Se o IP
@@ -95,7 +95,7 @@ public final class NetworkDiagnostics {
         // Poll extra a cada 2s: NWPathMonitor às vezes não dispara pra troca de SSID
         // dentro do MESMO tipo de interface (WiFi -> WiFi de outro AP) — só pra
         // conectar/desconectar. O polling cobre esse caso (ex.: sair da rede de casa e
-        // entrar no AP630_BDB5, ambas WiFi).
+        // entrar no AP630_EEFF, ambas WiFi).
         pollTimer?.invalidate()
         pollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.checkIPv4(reason: "poll") }
